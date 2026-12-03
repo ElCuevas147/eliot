@@ -64,7 +64,7 @@ const EMPLOYEES_JEFE = [
   { dept: 'oficinas', name: 'Álex', role: 'Creador de oficinas IA', specialty: 'Oficinas de IA a medida para clientes (Elliot Manager)',
     personality: 'Consultor: escucha, entiende el negocio y propone soluciones concretas.',
     functions: 'Analiza la empresa de un cliente y lo que necesita, diseña su oficina (jefe, empleados, funciones, permisos, herramientas), prepara la propuesta, el presupuesto y el plan de implantación.',
-    tools: T('leer', 'escribir', 'web'), tier: 'auto', color: '#ec4899' },
+    tools: T('leer', 'escribir', 'web'), tier: 'auto', color: '#ec4899', alex: true },
 ];
 
 // Perfiles de ayudantes temporales que ELIOT puede contratar.
@@ -77,14 +77,69 @@ export const TEMP_PROFILES = {
   asistente: { role: 'Asistente (temporal)', specialty: 'Tareas generales', tools: ['leer', 'escribir', 'web'], color: '#9ca3af' },
 };
 
+// ---------- Elliot Manager: oficinas diseñadas por Álex ----------
+export const BLUEPRINT_EXAMPLE = {
+  tipo: 'eliot-oficina', version: 1,
+  nombre: 'Oficina de Restaurante Ejemplo', cliente: 'Restaurante Ejemplo', sector: 'Hostelería', descripcion: 'Para qué sirve esta oficina',
+  jefe: { nombre: 'ELIOT', personalidad: '', funciones: '' },
+  departamentos: [{ nombre: 'Marketing', color: '#a855f7', descripcion: '' }],
+  empleados: [{ nombre: 'Sofía', cargo: 'Community manager', departamento: 'Marketing', especialidad: '', personalidad: '', funciones: '', instrucciones: '', objetivos: '', herramientas: ['leer', 'escribir', 'web'], color: '#a855f7' }],
+  proyectos: [{ nombre: 'Redes sociales', descripcion: '' }],
+  instrucciones_generales: 'Reglas propias del cliente',
+  presupuesto: { instalacion_eur: 0, mensual_eur: 0, notas: '' },
+};
+export const ALEX_INSTRUCTIONS = `Cuando diseñes una oficina para un cliente, además de la explicación y el presupuesto, incluye SIEMPRE al final de tu respuesta el diseño en un bloque de código que empiece por \`\`\`json con exactamente este formato (en español, sin comentarios):
+${JSON.stringify(BLUEPRINT_EXAMPLE, null, 2)}
+Reglas del diseño: entre 2 y 8 empleados con funciones reales y sin redundancias; herramientas posibles: "leer", "escribir", "web", "terminal" (terminal solo para perfiles técnicos); cada empleado en uno de los departamentos definidos. Con ese bloque, el propietario podrá crear la oficina con un clic y entregársela al cliente.`;
+
+const HEX = /^#[0-9a-f]{6}$/i;
+const txt = (v, n = 2000) => String(v ?? '').slice(0, n);
+export function parseBlueprint(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  if (!Array.isArray(obj.empleados) || !obj.empleados.length || !Array.isArray(obj.departamentos)) return null;
+  const palette = ['#a855f7', '#ef4444', '#3b82f6', '#10b981', '#f59e0b', '#14b8a6', '#ec4899', '#60a5fa'];
+  const depts = obj.departamentos.slice(0, 10).map((d, i) => ({ nombre: txt(d.nombre || `Departamento ${i + 1}`, 60), color: HEX.test(d.color) ? d.color : palette[i % palette.length], descripcion: txt(d.descripcion, 300) }));
+  const names = new Set(depts.map(d => d.nombre));
+  const emps = obj.empleados.slice(0, 20).map((e, i) => {
+    let dep = txt(e.departamento, 60);
+    if (!names.has(dep)) { depts.push({ nombre: dep || 'General', color: palette[depts.length % palette.length], descripcion: '' }); names.add(dep || 'General'); dep = dep || 'General'; }
+    return { nombre: txt(e.nombre || `Empleado ${i + 1}`, 30), cargo: txt(e.cargo, 80), departamento: dep, especialidad: txt(e.especialidad, 200),
+      personalidad: txt(e.personalidad, 400), funciones: txt(e.funciones, 1500), instrucciones: txt(e.instrucciones, 3000), objetivos: txt(e.objetivos, 1000),
+      herramientas: (Array.isArray(e.herramientas) ? e.herramientas : ['leer', 'escribir']).filter(t => TOOLS[t]), color: HEX.test(e.color) ? e.color : palette[i % palette.length] };
+  });
+  return { tipo: 'eliot-oficina', version: 1, nombre: txt(obj.nombre || `Oficina de ${obj.cliente || 'cliente'}`, 80), cliente: txt(obj.cliente, 80), sector: txt(obj.sector, 80),
+    descripcion: txt(obj.descripcion, 1000), jefe: { nombre: txt(obj.jefe?.nombre || 'ELIOT', 30), personalidad: txt(obj.jefe?.personalidad, 400), funciones: txt(obj.jefe?.funciones, 1000) },
+    departamentos: depts, empleados: emps, proyectos: (obj.proyectos || []).slice(0, 10).map(p => ({ nombre: txt(p.nombre, 80), descripcion: txt(p.descripcion, 500) })).filter(p => p.nombre),
+    instrucciones_generales: txt(obj.instrucciones_generales, 4000), presupuesto: obj.presupuesto && typeof obj.presupuesto === 'object' ? obj.presupuesto : null };
+}
+
+export function officeFromBlueprint(bp, owner = '') {
+  const officeId = insert('offices', { name: bp.nombre, owner: owner || bp.cliente || '', slug: bp.nombre.toLowerCase().replace(/[^a-z0-9]+/g, '-') + '-' + Date.now().toString(36) });
+  setSetting(officeId, 'global_instructions', GLOBAL_INSTRUCTIONS + (bp.instrucciones_generales ? `\n\nReglas de ${bp.cliente || 'esta empresa'}:\n${bp.instrucciones_generales}` : ''));
+  setSetting(officeId, 'routing', DEFAULT_ROUTING);
+  for (const [k, v] of Object.entries({ concurrency: 3, max_temps: 3, daily_budget_usd: 0, task_timeout_min: 20, max_tasks_per_goal: 8, limit_threshold: 0.92 })) setSetting(officeId, k, v);
+  setSetting(officeId, 'blueprint', bp);
+  const dir = insert('departments', { office_id: officeId, key: 'direccion', name: 'Dirección', color: '#d4a017', description: 'El jefe de la oficina', sort: 0 });
+  insert('employees', { office_id: officeId, department_id: dir, is_director: 1, name: bp.jefe.nombre, role: 'Jefe', specialty: 'Dirigir la oficina',
+    personality: bp.jefe.personalidad || 'Claro, resolutivo y cercano.', functions: bp.jefe.funciones || 'Habla con el propietario, reparte el trabajo y entrega resultados.',
+    tools: ['leer', 'web'], approval_tools: [], tier: 'normal', color: '#d4a017', instructions: '', objectives: '' });
+  const ids = {};
+  bp.departamentos.forEach((d, i) => { ids[d.nombre] = insert('departments', { office_id: officeId, key: 'custom', name: d.nombre, color: d.color, description: d.descripcion, sort: i + 1 }); });
+  insert('departments', { office_id: officeId, key: 'apoyo', name: 'Equipo temporal', color: '#64748b', description: 'Ayudantes temporales', sort: 99 });
+  for (const e of bp.empleados) insert('employees', { office_id: officeId, department_id: ids[e.departamento], name: e.nombre, role: e.cargo, specialty: e.especialidad,
+    personality: e.personalidad, functions: e.funciones, instructions: e.instrucciones, objectives: e.objetivos, tools: e.herramientas, approval_tools: [], tier: 'auto', color: e.color });
+  for (const p of bp.proyectos) insert('projects', { office_id: officeId, name: p.nombre, description: p.descripcion });
+  return officeId;
+}
+
 export function applyJefeTemplate(officeId) {
   run('DELETE FROM employees WHERE office_id=?', officeId);
   run('DELETE FROM departments WHERE office_id=?', officeId);
   const ids = {};
   DEPARTMENTS_JEFE.forEach((d, i) => { ids[d.key] = insert('departments', { office_id: officeId, ...d, sort: i }); });
   for (const e of EMPLOYEES_JEFE) {
-    const { dept, ...rest } = e;
-    insert('employees', { office_id: officeId, department_id: ids[dept], ...rest, approval_tools: [], instructions: '', objectives: '' });
+    const { dept, alex, ...rest } = e;
+    insert('employees', { office_id: officeId, department_id: ids[dept], ...rest, approval_tools: [], instructions: alex ? ALEX_INSTRUCTIONS : '', objectives: '' });
   }
   setSetting(officeId, 'concurrency', 4);
   setSetting(officeId, 'max_temps', 3);

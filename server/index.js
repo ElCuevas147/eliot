@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { db, DATA_DIR, DB_PATH, all, get, run, insert, update, getSetting, setSetting, parseJSON } from './db.js';
 import { addClient, changed, log } from './bus.js';
 import { detectAll, status as engineStatus, engines, DEFAULT_ROUTING } from './engines/index.js';
-import { seedOffice, applyJefeTemplate, GLOBAL_INSTRUCTIONS, TOOLS, INTEGRATIONS } from './seed.js';
+import { seedOffice, applyJefeTemplate, GLOBAL_INSTRUCTIONS, TOOLS, INTEGRATIONS, parseBlueprint, officeFromBlueprint, ALEX_INSTRUCTIONS } from './seed.js';
 import * as work from './work.js';
 
 const PORT = Number(process.env.ELIOT_PORT || 4700);
@@ -115,6 +115,14 @@ async function api(req, res, url) {
     log(oid, { kind: 'info', text: `Oficina "${b.name}" creada` });
     return send(res, 200, { id: oid });
   }
+  if (p === '/api/offices/import' && m === 'POST') {
+    const b = await body(req);
+    const bp = parseBlueprint(b.blueprint);
+    if (!bp) return send(res, 400, { error: 'El archivo no es una oficina de ELIOT válida' });
+    const oid = officeFromBlueprint(bp, b.owner);
+    log(oid, { kind: 'info', text: `🏢 Oficina "${bp.nombre}" creada desde archivo` });
+    return send(res, 200, { id: oid });
+  }
   if (p === '/api/folders') {
     const dir = url.searchParams.get('dir') || os.homedir();
     try {
@@ -160,6 +168,30 @@ async function api(req, res, url) {
     setSetting(officeId, 'global_instructions', GLOBAL_INSTRUCTIONS);
     log(officeId, { kind: 'info', text: '♻️ Oficina reorganizada: ELIOT + Valeria, Carla, Lucía y Álex' });
     return send(res, 200, { ok: true });
+  }
+  if (seg[0] === 'blueprints') {
+    if (!seg[1]) return send(res, 200, all('SELECT id, name, client, task_id, created_office_id, created_at FROM blueprints WHERE office_id=? ORDER BY id DESC', officeId));
+    const bp = own('blueprints', id);
+    if (!bp) return send(res, 404, { error: 'Diseño no encontrado' });
+    if (!seg[2] && m === 'GET') return send(res, 200, { ...bp, json: JSON.parse(bp.json) });
+    if (!seg[2] && m === 'DELETE') { run('DELETE FROM blueprints WHERE id=?', id); changed(); return send(res, 200, { ok: true }); }
+    if (seg[2] === 'download') {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-disposition': `attachment; filename="${encodeURIComponent((bp.name || 'oficina').replace(/[^\w\- ]+/g, '').trim() || 'oficina')}.eliot.json"` });
+      return res.end(JSON.stringify(JSON.parse(bp.json), null, 2));
+    }
+    if (seg[2] === 'create' && m === 'POST') {
+      const oid = officeFromBlueprint(JSON.parse(bp.json));
+      update('blueprints', id, { created_office_id: oid });
+      run("UPDATE approvals SET status='approved', decided_at=datetime('now') WHERE office_id=? AND kind='blueprint' AND detail LIKE ? AND status='pending'", officeId, `%|bp:${id}`);
+      log(officeId, { kind: 'info', text: `🏢 Oficina creada: ${bp.name}` });
+      log(oid, { kind: 'info', text: `🏢 Oficina "${bp.name}" creada a partir del diseño de Álex` });
+      return send(res, 200, { id: oid });
+    }
+  }
+  if (p === '/api/alex-instructions' && m === 'POST') {
+    const a = get("SELECT * FROM employees WHERE office_id=? AND name='Álex'", officeId);
+    if (a) update('employees', a.id, { instructions: ALEX_INSTRUCTIONS });
+    return send(res, 200, { ok: !!a });
   }
   if (p === '/api/backup' && m === 'POST') { const f = backup('manual'); log(officeId, { kind: 'info', text: 'Copia de seguridad creada' }); return send(res, 200, { file: f }); }
   if (p === '/api/changes') return send(res, 200, all('SELECT * FROM changes WHERE office_id=? ORDER BY id DESC LIMIT 200', officeId));

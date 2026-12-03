@@ -6,7 +6,7 @@ import os from 'node:os';
 import { all, get, run, insert, update, getSetting, setSetting, parseJSON } from './db.js';
 import { emit, changed, log } from './bus.js';
 import { engines, choose, TIER_LABEL } from './engines/index.js';
-import { TOOLS, ALWAYS_DENY, TEMP_PROFILES } from './seed.js';
+import { TOOLS, ALWAYS_DENY, TEMP_PROFILES, parseBlueprint } from './seed.js';
 
 const RANK = { low: 0, normal: 1, critical: 2 };
 const maxTier = (a, b) => (RANK[a] ?? 1) >= (RANK[b] ?? 1) ? a : b;
@@ -452,15 +452,35 @@ async function reviewTask(officeId, taskId) {
   const verdict = res.ok ? extractJSON(res.text) : null;
   if (!verdict) {
     update('tasks', taskId, { status: 'done', review: 'Sin revisión automática (' + (res.error || 'respuesta no válida') + ')', finished_at: now() });
+    detectBlueprint(officeId, t.result, { taskId, goalId: t.goal_id, employeeId: t.employee_id });
   } else if (verdict.aprobado === false && t.attempts < t.max_attempts) {
     update('tasks', taskId, { status: 'pending', review: verdict.comentario, feedback: verdict.comentario });
     log(officeId, { employee_id: dir.id, task_id: taskId, kind: 'review', text: `ELIOT pide correcciones a ${emp?.name}: ${verdict.comentario}` });
     return;
   } else {
     update('tasks', taskId, { status: 'done', review: (verdict.aprobado === false ? '⚠️ Aceptada con reservas: ' : '✅ ') + (verdict.comentario || ''), finished_at: now() });
+    detectBlueprint(officeId, t.result, { taskId, goalId: t.goal_id, employeeId: t.employee_id });
     log(officeId, { employee_id: dir.id, task_id: taskId, kind: 'review', text: `ELIOT revisa "${t.title}": ${verdict.comentario || 'OK'}` });
   }
   checkGoal(officeId, t.goal_id);
+}
+
+// ---------- Elliot Manager: detectar oficinas diseñadas ----------
+export function detectBlueprint(officeId, text, { taskId = null, goalId = null, employeeId = null } = {}) {
+  if (!text || !/empleados/.test(text)) return null;
+  const blocks = [...text.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)].map(m => m[1]);
+  for (const b of blocks) {
+    let obj; try { obj = JSON.parse(b); } catch { continue; }
+    const bp = parseBlueprint(obj);
+    if (!bp) continue;
+    const id = insert('blueprints', { office_id: officeId, task_id: taskId, name: bp.nombre, client: bp.cliente, json: JSON.stringify(bp) });
+    insert('approvals', { office_id: officeId, task_id: taskId, goal_id: goalId, employee_id: employeeId, kind: 'blueprint',
+      title: `Álex ha diseñado: ${bp.nombre}`, detail: `${bp.empleados.length} empleados en ${bp.departamentos.length} departamentos${bp.presupuesto?.instalacion_eur ? ` · instalación ${bp.presupuesto.instalacion_eur} € · ${bp.presupuesto.mensual_eur || 0} €/mes` : ''}. ¿Crear la oficina? |bp:${id}` });
+    log(officeId, { employee_id: employeeId, task_id: taskId, kind: 'approval', text: `🏢 Nueva oficina diseñada lista para crear: ${bp.nombre}` });
+    emit('notify', { title: 'Oficina diseñada', text: `${bp.nombre}: puedes crearla con un clic` });
+    return id;
+  }
+  return null;
 }
 
 // ---------- 5. Informe final ----------
@@ -538,6 +558,7 @@ export async function chat(officeId, employeeId, text, projectId = null) {
     if (res.session_id && res.engine === 'claude') update('employees', employeeId, { session_id: res.session_id });
     const reply = res.ok ? res.text : `⚠️ No he podido responder: ${res.error}`;
     insert('messages', { office_id: officeId, employee_id: employeeId, role: 'employee', text: reply });
+    if (res.ok) detectBlueprint(officeId, reply, { employeeId });
     if (!res.ok && emp.session_id) update('employees', employeeId, { session_id: null });
     return { reply, engine: res.engine, model: res.model };
   } finally {

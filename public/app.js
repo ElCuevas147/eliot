@@ -212,8 +212,9 @@ const LIVE = {
     A.innerHTML = S.approvals.length ? `<h2>Te necesitan (${S.approvals.length})</h2>` + S.approvals.map(a => `
       <div class="card alert">
         <div class="row between"><b>${esc(a.title)}</b><span class="faint small">${when(a.created_at)}</span></div>
-        ${a.detail ? `<div class="small muted" style="margin:6px 0;white-space:pre-wrap">${esc(a.detail).slice(0, 600)}</div>` : ''}
+        ${a.detail ? `<div class="small muted" style="margin:6px 0;white-space:pre-wrap">${esc(a.detail.replace(/\s*\|bp:\d+$/, '')).slice(0, 600)}</div>` : ''}
         ${a.kind === 'task' ? `<div class="row"><input type="text" class="grow" id="note${a.id}" placeholder="Nota opcional"><button class="btn gold sm" data-action="approve" data-id="${a.id}">✔ Autorizar</button><button class="btn sm danger" data-action="reject" data-id="${a.id}">✖ Rechazar</button></div>` : ''}
+        ${a.kind === 'blueprint' ? (() => { const bid = (a.detail.match(/\|bp:(\d+)/) || [])[1]; return `<div class="row"><button class="btn sm gold" data-action="bp-create" data-id="${bid}">🏢 Crear oficina</button><button class="btn sm" data-action="bp-view" data-id="${bid}">👁 Ver diseño</button><a class="btn sm" href="/api/blueprints/${bid}/download?office=${officeId}">⬇️ Archivo para el cliente</a><button class="btn sm ghost" data-action="reject" data-id="${a.id}">Descartar</button></div>`; })() : ''}
         ${a.kind === 'question' ? `<button class="btn sm gold" data-action="tab" data-tab="director">Responder a ELIOT</button>` : ''}
         ${a.kind === 'report' ? `<div class="row"><button class="btn sm gold" data-action="view-goal" data-id="${a.goal_id}">📋 Ver informe</button><button class="btn sm" data-action="approve" data-id="${a.id}">✔ Visto, está bien</button><button class="btn sm" data-action="report-changes" data-id="${a.id}">✏️ Pedir cambios</button></div>` : ''}
       </div>`).join('') : '';
@@ -334,7 +335,11 @@ function settingsSkeleton() {
     <div class="row" style="margin-top:8px"><button class="btn sm" data-action="backup">💾 Copia ahora</button><button class="btn sm" data-action="changes">🕓 Historial de cambios</button></div>
     <h2>Oficinas</h2>
     <p class="muted small">Puedes tener varias oficinas separadas en este ordenador (por ejemplo, una para cada cliente de Elliot Manager). Sus datos no se mezclan.</p>
-    <div class="row"><select id="officeSwitch"></select><button class="btn sm" data-action="switch-office">Cambiar</button><button class="btn sm" data-action="new-office">＋ Nueva oficina</button></div>`;
+    <div class="row"><select id="officeSwitch"></select><button class="btn sm" data-action="switch-office">Cambiar</button><button class="btn sm" data-action="new-office">＋ Nueva oficina</button>
+      <label class="btn sm">📥 Importar oficina desde archivo<input type="file" accept=".json" hidden id="importOffice"></label></div>
+    <h2>Oficinas diseñadas por Álex</h2>
+    <p class="muted small">Pídele a ELIOT: «Que Álex diseñe una oficina para [cliente] que necesita [...]». Cuando Álex termine, la oficina aparece aquí lista para crearla o para descargar el archivo y entregárselo al cliente, que lo importa en su ELIOT.</p>
+    <div id="bpList"></div>`;
 }
 
 // ---------- ficha del empleado ----------
@@ -508,7 +513,9 @@ async function wizard(b, step = 1) {
   if (step === 1) modal(`<h1>Bienvenido a ELIOT</h1><p class="muted">Tu oficina virtual de inteligencia artificial. Vamos a prepararla para este ordenador en 4 pasos.</p>${steps}
     <div class="field"><label>¿Cómo te llamas?</label><input type="text" id="w_owner" value="${esc(W.owner)}"></div>
     <div class="field"><label>Nombre de tu oficina / empresa</label><input type="text" id="w_name" value="${esc(W.name || '')}" placeholder="Bestep, Tarjeta Local, …"></div>
+    <div class="card small">¿Te han entregado un <b>archivo de oficina</b> (.eliot.json)? <label class="btn sm gold" style="margin-left:6px">📥 Importarlo<input type="file" accept=".json" hidden id="wizImport"></label><div class="faint">Se crea la oficina completa con su equipo. Luego solo tienes que añadir tus proyectos.</div></div>
     <div class="row"><div class="grow"></div>${W.allowClose ? '<button class="btn ghost" data-action="wiz-cancel">Cancelar</button>' : ''}<button class="btn gold" data-action="wiz" data-step="2">Siguiente →</button></div>`);
+  if (step === 1) $('#wizImport').onchange = ev => importOfficeFile(ev.target.files[0], val('w_owner'));
   if (step === 2) modal(`<h1>Tus inteligencias artificiales</h1><p class="muted">Esto es lo que he encontrado en este ordenador. Cada IA usa tu propia cuenta.</p>${steps}
     <div id="wizEngines">${W.engines.map(e => `<div class="card engine-card"><span style="font-size:20px">${e.available ? '🟢' : '⚪'}</span><div><b>${esc(e.label)}</b><div class="small muted">${esc(e.note)}</div></div><span></span></div>`).join('')}</div>
     <p class="small muted">Con una sola IA ya funciona. Puedes añadir más cuando quieras (Ajustes → Inteligencias artificiales).</p>
@@ -539,7 +546,42 @@ async function importFolders(dir) {
     <div class="row" style="margin-top:12px"><div class="grow"></div><button class="btn gold" data-action="import-do">Importar seleccionadas</button></div>`, true);
 }
 
+async function renderBlueprints() {
+  const L = $('#bpList'); if (!L) return;
+  const list = await api('blueprints');
+  L.innerHTML = list.map(b => `<div class="card"><div class="row between"><b>🏢 ${esc(b.name)}</b><span class="small faint">${when(b.created_at)}</span></div>
+    <div class="small muted">${esc(b.client || '')}${b.created_office_id ? ' · ✅ oficina creada' : ''}</div>
+    <div class="row" style="margin-top:8px"><button class="btn sm gold" data-action="bp-create" data-id="${b.id}">${b.created_office_id ? 'Crear otra copia' : 'Crear oficina'}</button><button class="btn sm" data-action="bp-view" data-id="${b.id}">Ver diseño</button><a class="btn sm" href="/api/blueprints/${b.id}/download?office=${officeId}">⬇️ Descargar archivo</a><button class="btn sm ghost" data-action="bp-del" data-id="${b.id}">Eliminar</button></div></div>`).join('') || '<div class="empty">Todavía ninguna.</div>';
+}
+async function importOfficeFile(file, owner) {
+  if (!file) return;
+  let json; try { json = JSON.parse(await file.text()); } catch { return toast('Ese archivo no es válido', true); }
+  try {
+    const r = await api('offices/import', { method: 'POST', body: { blueprint: json, owner } });
+    localStorage.setItem('eliot.office', r.id); location.reload();
+  } catch (e) { toast(esc(e.message), true); }
+}
+
 const ACTIONS = {
+  'bp-view': async el => {
+    const b = await api(`blueprints/${el.dataset.id}`); const j = b.json;
+    modal(`<div class="row between"><h1>${esc(j.nombre)}</h1><button class="btn ghost" data-action="close-modal">✕</button></div>
+      <p class="muted">${esc(j.cliente)}${j.sector ? ' · ' + esc(j.sector) : ''}</p><p>${esc(j.descripcion)}</p>
+      <h2>Jefe</h2><div class="card"><b>👑 ${esc(j.jefe.nombre)}</b><div class="small muted">${esc(j.jefe.funciones)}</div></div>
+      <h2>Equipo (${j.empleados.length})</h2>
+      ${j.departamentos.map(d => `<h3 style="color:${esc(d.color)}">■ ${esc(d.nombre)}</h3>${j.empleados.filter(e => e.departamento === d.nombre).map(e => `<div class="card"><b>${esc(e.nombre)}</b> · ${esc(e.cargo)}<div class="small muted">${esc(e.funciones)}</div><div class="small faint">Herramientas: ${e.herramientas.join(', ') || 'ninguna'}</div></div>`).join('')}`).join('')}
+      ${j.proyectos.length ? `<h2>Proyectos iniciales</h2>${j.proyectos.map(p => `<div class="small">📁 <b>${esc(p.nombre)}</b> ${esc(p.descripcion)}</div>`).join('')}` : ''}
+      ${j.instrucciones_generales ? `<h2>Reglas de la empresa</h2><div class="card small">${esc(j.instrucciones_generales)}</div>` : ''}
+      ${j.presupuesto ? `<h2>Presupuesto</h2><div class="card">Instalación: <b>${esc(j.presupuesto.instalacion_eur ?? '—')} €</b> · Mensual: <b>${esc(j.presupuesto.mensual_eur ?? '—')} €</b><div class="small muted">${esc(j.presupuesto.notas || '')}</div></div>` : ''}
+      <div class="row" style="margin-top:14px"><button class="btn gold" data-action="bp-create" data-id="${b.id}">🏢 Crear oficina</button><a class="btn" href="/api/blueprints/${b.id}/download?office=${officeId}">⬇️ Archivo para el cliente</a></div>`, true);
+  },
+  'bp-create': async el => {
+    if (!confirm('¿Crear esta oficina? Será una oficina nueva y separada en este ordenador (tu oficina actual no cambia).')) return;
+    const r = await post(`blueprints/${el.dataset.id}/create`);
+    closeModal(); refresh();
+    if (confirm('Oficina creada. ¿Quieres entrar ahora en ella? (Puedes volver a la tuya en Ajustes → Oficinas)')) { localStorage.setItem('eliot.office', r.id); location.reload(); }
+  },
+  'bp-del': async el => { if (confirm('¿Eliminar este diseño?')) { await del(`blueprints/${el.dataset.id}`); renderBlueprints(); } },
   'import-folders': () => importFolders(S.dataDir ? '' : ''),
   'import-browse': el => importFolders(el.dataset.path),
   'import-do': async () => {
@@ -687,6 +729,6 @@ $('#projectFocus').addEventListener('change', e => { office.focusProject = Numbe
 
 // selector de oficinas en ajustes
 const _settings = LIVE.settings;
-LIVE.settings = () => { _settings(); const sel = $('#officeSwitch'); if (sel && !sel.options.length) api('bootstrap').then(b => { sel.innerHTML = b.offices.map(o => `<option value="${o.id}" ${o.id === officeId ? 'selected' : ''}>${esc(o.name)}</option>`).join(''); }); };
+LIVE.settings = () => { _settings(); renderBlueprints(); const inp = $('#importOffice'); if (inp && !inp.dataset.bound) { inp.dataset.bound = 1; inp.onchange = ev => importOfficeFile(ev.target.files[0]); } const sel = $('#officeSwitch'); if (sel && !sel.options.length) api('bootstrap').then(b => { sel.innerHTML = b.offices.map(o => `<option value="${o.id}" ${o.id === officeId ? 'selected' : ''}>${esc(o.name)}</option>`).join(''); }); };
 
 boot();

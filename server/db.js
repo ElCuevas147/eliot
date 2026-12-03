@@ -112,6 +112,10 @@ function addColumn(table, col, def) {
 }
 addColumn('employees', 'is_temp', 'INTEGER DEFAULT 0');   // 0 fijo · 1 temporal activo · 2 temporal ya terminado
 addColumn('employees', 'goal_id', 'INTEGER');
+db.exec(`CREATE TABLE IF NOT EXISTS blueprints (
+  id INTEGER PRIMARY KEY, office_id INTEGER NOT NULL, task_id INTEGER, name TEXT, client TEXT,
+  json TEXT NOT NULL, created_office_id INTEGER, created_at TEXT DEFAULT (datetime('now'))
+)`);
 
 export const all = (sql, ...p) => db.prepare(sql).all(...p);
 export const get = (sql, ...p) => db.prepare(sql).get(...p);
