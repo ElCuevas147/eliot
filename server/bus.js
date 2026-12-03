@@ -1,5 +1,5 @@
 // Bus de eventos: avisa al navegador (SSE) de cualquier cambio real.
-import { insert } from './db.js';
+import { insert, get } from './db.js';
 
 const clients = new Set();
 let pending = null;
@@ -27,3 +27,10 @@ export function log(officeId, { employee_id = null, task_id = null, goal_id = nu
 }
 
 setInterval(() => { for (const c of clients) c.write(': ping\n\n'); }, 25000).unref();
+
+// Aviso permanente (bandeja 🔔): queda guardado aunque cambies de oficina.
+export function notify(officeId, { kind = 'info', title, text = '', employee_id = null, goal_id = null, task_id = null }) {
+  const id = insert('notifications', { office_id: officeId, kind, title: String(title).slice(0, 200), text: String(text).slice(0, 600), employee_id, goal_id, task_id });
+  const office = get('SELECT name FROM offices WHERE id=?', officeId);
+  emit('notification', { id, office_id: officeId, office: office?.name, kind, title, text: String(text).slice(0, 300), employee_id, goal_id, task_id });
+}

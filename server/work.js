@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { all, get, run, insert, update, getSetting, setSetting, parseJSON } from './db.js';
-import { emit, changed, log } from './bus.js';
+import { emit, changed, log, notify } from './bus.js';
 import { engines, choose, TIER_LABEL } from './engines/index.js';
 import { TOOLS, ALWAYS_DENY, TEMP_PROFILES, parseBlueprint } from './seed.js';
 
@@ -258,7 +258,7 @@ Responde SOLO con JSON:
     update('goals', goalId, { status: 'done', plan: JSON.stringify(plan), report: plan.respuesta, finished_at: now() });
     insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text: plan.respuesta });
     log(officeId, { goal_id: goalId, employee_id: dir.id, kind: 'plan', text: 'ELIOT te ha respondido' });
-    emit('notify', { title: 'ELIOT te responde', text: String(plan.respuesta).slice(0, 140) });
+    notify(officeId, { kind: 'reply', title: 'ELIOT te ha respondido', text: plan.respuesta, employee_id: dir.id, goal_id: goalId });
     return;
   }
   update('goals', goalId, { plan: JSON.stringify(plan) });
@@ -268,6 +268,7 @@ Responde SOLO con JSON:
     insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text: `${plan.resumen || ''}\n\nAntes de empezar necesito saber:\n${q}` });
     insert('approvals', { office_id: officeId, goal_id: goalId, employee_id: dir.id, kind: 'question', title: 'ELIOT necesita información', detail: q });
     setEmp(dir.id, 'needs_approval', 'Tiene preguntas para ti');
+    notify(officeId, { kind: 'question', title: 'ELIOT te pregunta algo', text: q, employee_id: dir.id, goal_id: goalId });
     log(officeId, { goal_id: goalId, employee_id: dir.id, kind: 'question', text: 'ELIOT necesita más información antes de empezar' });
     return;
   }
@@ -298,6 +299,7 @@ Responde SOLO con JSON:
   update('goals', goalId, { status: 'running' });
   insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee',
     text: `${plan.respuesta || plan.resumen || 'Entendido, me pongo.'}\n\n${who.join('\n')}${(plan.preguntas || []).length ? '\n\nDudas que convendría aclarar: ' + plan.preguntas.join(' / ') : ''}` });
+  notify(officeId, { kind: 'plan', title: `ELIOT ha repartido ${tasks.length} tarea(s)`, text: who.join(' · '), employee_id: dir.id, goal_id: goalId });
   log(officeId, { goal_id: goalId, employee_id: dir.id, kind: 'plan', text: `ELIOT reparte ${tasks.length} tarea(s)${temps ? ` y contrata ${temps} ayudante(s)` : ''} (${res.reason})` });
   tick();
 }
@@ -364,6 +366,7 @@ function scheduleOffice(officeId) {
       insert('approvals', { office_id: officeId, task_id: t.id, goal_id: t.goal_id, employee_id: t.employee_id, kind: 'task',
         title: `${emp?.name || 'Un empleado'} quiere empezar: ${t.title}`, detail: t.description });
       setEmp(t.employee_id, 'needs_approval', 'Esperando tu autorización');
+      notify(officeId, { kind: 'approval', title: `${emp?.name || 'Un empleado'} necesita tu autorización`, text: t.title, employee_id: t.employee_id, goal_id: t.goal_id, task_id: t.id });
       log(officeId, { task_id: t.id, employee_id: t.employee_id, kind: 'approval', text: `Necesita tu aprobación: ${t.title}` });
       continue;
     }
@@ -438,6 +441,7 @@ async function runTask(officeId, taskId) {
       update('tasks', taskId, { status: 'failed', error: res.error, finished_at: now() });
       setEmp(emp.id, 'error', res.error?.slice(0, 80));
       log(officeId, { employee_id: emp.id, task_id: taskId, kind: 'error', text: `"${t.title}" ha fallado: ${res.error}` });
+      notify(officeId, { kind: 'error', title: `${emp.name} no pudo terminar: ${t.title}`, text: res.error, employee_id: emp.id, goal_id: t.goal_id, task_id: taskId });
       checkGoal(officeId, t.goal_id);
     }
     setTimeout(tick, 1000);
@@ -475,6 +479,7 @@ async function reviewTask(officeId, taskId) {
   const verdict = res.ok ? extractJSON(res.text) : null;
   if (!verdict) {
     update('tasks', taskId, { status: 'done', review: 'Sin revisión automática (' + (res.error || 'respuesta no válida') + ')', finished_at: now() });
+    notify(officeId, { kind: 'done', title: `${emp?.name} ha terminado: ${t.title}`, text: (t.result || '').slice(0, 400), employee_id: t.employee_id, goal_id: t.goal_id, task_id: taskId });
     detectBlueprint(officeId, t.result, { taskId, goalId: t.goal_id, employeeId: t.employee_id });
   } else if (verdict.aprobado === false && t.attempts < t.max_attempts) {
     update('tasks', taskId, { status: 'pending', review: verdict.comentario, feedback: verdict.comentario });
@@ -484,6 +489,7 @@ async function reviewTask(officeId, taskId) {
     update('tasks', taskId, { status: 'done', review: (verdict.aprobado === false ? '⚠️ Aceptada con reservas: ' : '✅ ') + (verdict.comentario || ''), finished_at: now() });
     detectBlueprint(officeId, t.result, { taskId, goalId: t.goal_id, employeeId: t.employee_id });
     log(officeId, { employee_id: dir.id, task_id: taskId, kind: 'review', text: `ELIOT revisa "${t.title}": ${verdict.comentario || 'OK'}` });
+    notify(officeId, { kind: 'done', title: `${emp?.name} ha terminado: ${t.title}`, text: (t.result || '').slice(0, 400), employee_id: t.employee_id, goal_id: t.goal_id, task_id: taskId });
   }
   checkGoal(officeId, t.goal_id);
 }
@@ -500,7 +506,7 @@ export function detectBlueprint(officeId, text, { taskId = null, goalId = null, 
     insert('approvals', { office_id: officeId, task_id: taskId, goal_id: goalId, employee_id: employeeId, kind: 'blueprint',
       title: `Álex ha diseñado: ${bp.nombre}`, detail: `${bp.empleados.length} empleados en ${bp.departamentos.length} departamentos${bp.presupuesto?.instalacion_eur ? ` · instalación ${bp.presupuesto.instalacion_eur} € · ${bp.presupuesto.mensual_eur || 0} €/mes` : ''}. ¿Crear la oficina? |bp:${id}` });
     log(officeId, { employee_id: employeeId, task_id: taskId, kind: 'approval', text: `🏢 Nueva oficina diseñada lista para crear: ${bp.nombre}` });
-    emit('notify', { title: 'Oficina diseñada', text: `${bp.nombre}: puedes crearla con un clic` });
+    notify(officeId, { kind: 'blueprint', title: `Álex ha diseñado: ${bp.nombre}`, text: 'Puedes crearla con un clic o descargar el archivo para el cliente', employee_id: employeeId, goal_id: goalId, task_id: taskId });
     return id;
   }
   return null;
@@ -556,7 +562,7 @@ No inventes nada que no esté en el trabajo realizado.`, goalId });
   retireTemps(officeId, goalId);
   setEmp(dir.id, 'needs_approval', 'Tiene un informe para ti');
   log(officeId, { goal_id: goalId, employee_id: dir.id, kind: 'report', text: `Informe final listo: ${goal.text.slice(0, 100)}` });
-  emit('notify', { title: 'Informe listo', text: goal.text.slice(0, 120) });
+  notify(officeId, { kind: 'report', title: failed ? 'Informe listo (con problemas)' : 'Informe listo', text: goal.text, employee_id: dir.id, goal_id: goalId });
 }
 
 // ---------- 6. Chat directo con un empleado ----------
@@ -582,6 +588,7 @@ export async function chat(officeId, employeeId, text, projectId = null) {
     const reply = res.ok ? res.text : `⚠️ No he podido responder: ${res.error}`;
     insert('messages', { office_id: officeId, employee_id: employeeId, role: 'employee', text: reply });
     if (res.ok) detectBlueprint(officeId, reply, { employeeId });
+    notify(officeId, { kind: res.ok ? 'chat' : 'error', title: res.ok ? `${emp.name} te ha respondido` : `${emp.name} no pudo responderte`, text: reply, employee_id: employeeId });
     if (!res.ok && emp.session_id) update('employees', employeeId, { session_id: null });
     return { reply, engine: res.engine, model: res.model };
   } finally {

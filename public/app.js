@@ -18,9 +18,10 @@ function readOffice() {
 }
 let officeId = readOffice();
 // Cambiar de oficina: se guarda en la dirección de la página y en el navegador
-function goOffice(id) {
+function goOffice(id, abrir) {
   try { localStorage.setItem('eliot.office', id); } catch {}
   const u = new URL(location.href); u.searchParams.set('oficina', id);
+  if (abrir) u.searchParams.set('abrir', abrir); else u.searchParams.delete('abrir');
   location.href = u.toString();
 }
 let S = null;            // estado actual
@@ -97,6 +98,9 @@ async function boot() {
   };
   await refresh();
   connect();
+  loadNotifs();
+  const abrir = new URLSearchParams(location.search).get('abrir');
+  if (abrir) { const u = new URL(location.href); u.searchParams.delete('abrir'); history.replaceState(null, '', u); openTarget(abrir); }
   if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
 }
 
@@ -118,15 +122,18 @@ function connect() {
     const a = JSON.parse(ev.data);
     if (a.office_id !== officeId) return;
     if (a.employee_id) office.pulse(a.employee_id);
-    if (['approval', 'question'].includes(a.kind)) { toast('🔴 ' + esc(a.text), true, () => switchTab('control')); ding(); }
-    if (a.kind === 'error') toast('⚠️ ' + esc(a.text), true);
+
   });
-  es.addEventListener('notify', ev => {
+  es.addEventListener('notification', ev => {
     const n = JSON.parse(ev.data);
-    toast(`📋 <b>${esc(n.title)}</b><br>${esc(n.text)}`, false, () => switchTab('director'));
+    const other = n.office_id !== officeId;
+    toast(`${NICON[n.kind] || '🔔'} ${other ? `<span class="office-tag">${esc(n.office)}</span>` : ''}<b>${esc(n.title)}</b>${n.text ? `<br><span class="small muted">${esc(n.text.slice(0, 140))}</span>` : ''}`, n.kind === 'error' || n.kind === 'approval' || n.kind === 'question', () => openNotif(n));
     ding();
-    if (Notification.permission === 'granted') new Notification('ELIOT · ' + n.title, { body: n.text });
+    try { if (Notification.permission === 'granted') new Notification(`ELIOT · ${other ? n.office + ' · ' : ''}${n.title}`, { body: (n.text || '').slice(0, 160) }); } catch {}
+    loadNotifs();
+    if (tab === 'control') LIVE.control();
   });
+  es.onopen = () => loadNotifs();
   es.addEventListener('employee', ev => {
     const e = JSON.parse(ev.data);
     const emp = S?.employees.find(x => x.id === e.id);
@@ -197,6 +204,8 @@ const SKELETON = {
     <h2>Encargos</h2><div id="goalList"></div>`,
   control: () => `
     <div id="approvalList"></div>
+    <div class="row between"><h2>Bandeja de esta oficina</h2><button class="btn sm ghost" data-action="notif-read-all-office">Marcar leídos</button></div>
+    <div class="card" id="inboxList" style="max-height:380px;overflow:auto;padding:4px"></div>
     <h2>Tareas</h2>
     <div class="row between" style="margin-bottom:8px">
       <div class="pill-row" id="taskFilter">
@@ -236,6 +245,7 @@ const LIVE = {
   },
   control() {
     const A = $('#approvalList'); if (!A) return;
+    const box = $('#inboxList'); if (box) box.innerHTML = notifItems(NOTIFS.list.filter(n => n.office_id === officeId).slice(0, 40));
     A.innerHTML = S.approvals.length ? `<h2>Te necesitan (${S.approvals.length})</h2>` + S.approvals.map(a => `
       <div class="card alert">
         <div class="row between"><b>${esc(a.title)}</b><span class="faint small">${when(a.created_at)}</span></div>
@@ -589,7 +599,51 @@ async function importOfficeFile(file, owner) {
   } catch (e) { toast(esc(e.message), true); }
 }
 
+// ---------- bandeja de avisos (todas las oficinas, guardada) ----------
+const NICON = { done: '✅', chat: '💬', reply: '👔', report: '📋', plan: '🗂️', approval: '🔴', question: '❓', error: '⚠️', blueprint: '🏢', info: '🔔' };
+let NOTIFS = { list: [], unread: [] }, notifFilter = 'all';
+async function loadNotifs() {
+  try { NOTIFS = await api('notifications'); } catch { return; }
+  const total = NOTIFS.unread.reduce((s, u) => s + u.n, 0);
+  $('#bellCount').textContent = total ? (total > 99 ? '99+' : total) : '';
+  const os = $('#officeSelect');
+  if (os) for (const o of os.options) { const u = NOTIFS.unread.find(x => String(x.office_id) === o.value); const base = o.textContent.replace(/ \(\d+\)$/, ''); o.textContent = u && Number(o.value) !== officeId ? `${base} (${u.n})` : base; }
+  if (!$('#notifPanel').classList.contains('hidden')) renderNotifPanel();
+  const box = $('#inboxList'); if (box) box.innerHTML = notifItems(NOTIFS.list.filter(n => n.office_id === officeId).slice(0, 40));
+}
+function notifItems(list) {
+  return list.map(n => `<div class="notif ${n.read ? '' : 'unread'}" data-action="open-notif" data-id="${n.id}">
+    <div class="ni">${NICON[n.kind] || '🔔'}</div>
+    <div><div class="nt">${esc(n.title)}</div>${n.text ? `<div class="nx">${esc(n.text)}</div>` : ''}
+    <div class="nm">${n.office_id !== officeId ? `<span class="office-tag">${esc(n.office)}</span>` : ''}${when(n.created_at)}</div></div></div>`).join('') || '<div class="empty">No hay avisos.</div>';
+}
+function renderNotifPanel() {
+  const list = notifFilter === 'all' ? NOTIFS.list : NOTIFS.list.filter(n => n.office_id === officeId);
+  $('#notifPanel').innerHTML = `<div class="row between" style="margin-bottom:8px"><b>🔔 Avisos</b>
+    <div class="row"><div class="pill-row"><button data-action="notif-filter" data-f="all" class="${notifFilter === 'all' ? 'on' : ''}">Todas las oficinas</button><button data-action="notif-filter" data-f="this" class="${notifFilter === 'this' ? 'on' : ''}">Esta oficina</button></div>
+    <button class="btn sm ghost" data-action="notif-read-all">Marcar leídos</button></div></div>${notifItems(list)}`;
+}
+function openNotif(n) {
+  if (!n.read) post('notifications', { ids: [n.id] }).then(loadNotifs);
+  const target = n.kind === 'chat' ? `emp:${n.employee_id}` : n.task_id && !n.goal_id ? `task:${n.task_id}` : n.goal_id ? `goal:${n.goal_id}` : n.kind === 'blueprint' || n.kind === 'approval' ? 'control' : n.employee_id ? `emp:${n.employee_id}` : 'control';
+  $('#notifPanel').classList.add('hidden');
+  if (n.office_id !== officeId) return goOffice(n.office_id, target);
+  openTarget(target);
+}
+function openTarget(t) {
+  const [k, id] = t.split(':');
+  if (k === 'goal') { switchTab('director'); viewGoal(id); }
+  else if (k === 'task') { switchTab('control'); viewTask(id); }
+  else if (k === 'emp') openDrawer(Number(id), 'chat');
+  else switchTab('control');
+}
+
 const ACTIONS = {
+  'notif-read-all-office': async () => { await post('notifications', { all: true, office_id: officeId }); loadNotifs(); },
+  'toggle-notifs': () => { const p = $('#notifPanel'); p.classList.toggle('hidden'); if (!p.classList.contains('hidden')) { renderNotifPanel(); loadNotifs(); } },
+  'notif-filter': el => { notifFilter = el.dataset.f; renderNotifPanel(); },
+  'notif-read-all': async () => { await post('notifications', { all: true, ...(notifFilter === 'this' ? { office_id: officeId } : {}) }); loadNotifs(); },
+  'open-notif': el => { const n = NOTIFS.list.find(x => x.id === Number(el.dataset.id)); if (n) openNotif(n); },
   'bp-view': async el => {
     const b = await api(`blueprints/${el.dataset.id}`); const j = b.json;
     modal(`<div class="row between"><h1>${esc(j.nombre)}</h1><button class="btn ghost" data-action="close-modal">✕</button></div>
@@ -741,6 +795,7 @@ document.addEventListener('click', async ev => {
   const f = ev.target.closest('#taskFilter button');
   if (f) { document.querySelectorAll('#taskFilter button').forEach(b => b.classList.toggle('on', b === f)); return LIVE.control(); }
   const a = ev.target.closest('[data-action]');
+  if (!ev.target.closest('#notifPanel') && a?.dataset.action !== 'toggle-notifs') $('#notifPanel').classList.add('hidden');
   if (!a) { if (ev.target.id === 'modal') closeModal(); return; }
   ev.preventDefault();
   try { await ACTIONS[a.dataset.action]?.(a); } catch (e) { toast(esc(e.message), true); }

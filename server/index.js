@@ -115,6 +115,18 @@ async function api(req, res, url) {
     log(oid, { kind: 'info', text: `Oficina "${b.name}" creada` });
     return send(res, 200, { id: oid });
   }
+  if (p === '/api/notifications') {
+    if (m === 'POST') {
+      const b = await body(req);
+      if (b.all) run('UPDATE notifications SET read=1 WHERE read=0' + (b.office_id ? ' AND office_id=' + Number(b.office_id) : ''));
+      else for (const nid of (b.ids || []).slice(0, 500)) run('UPDATE notifications SET read=1 WHERE id=?', Number(nid));
+      return send(res, 200, { ok: true });
+    }
+    const list = all(`SELECT n.*, o.name AS office, e.name AS employee FROM notifications n LEFT JOIN offices o ON o.id=n.office_id LEFT JOIN employees e ON e.id=n.employee_id
+      ${url.searchParams.get('office_only') ? 'WHERE n.office_id=' + Number(url.searchParams.get('office_only')) : ''} ORDER BY n.id DESC LIMIT 300`);
+    const unread = all('SELECT office_id, COUNT(*) n FROM notifications WHERE read=0 GROUP BY office_id');
+    return send(res, 200, { list, unread });
+  }
   if (p === '/api/offices/import' && m === 'POST') {
     const b = await body(req);
     const bp = parseBlueprint(b.blueprint);
@@ -346,6 +358,17 @@ for (const s of Object.values(engineStatus)) console.log(`  ${s.available ? '✔
 try { backup('auto'); } catch (e) { console.log('  (copia de seguridad no creada: ' + e.message + ')'); }
 setInterval(() => { try { backup('auto'); } catch {} }, 24 * 3600 * 1000).unref();
 setInterval(() => detectAll().then(changed), 10 * 60 * 1000).unref();
+// Primera vez con bandeja: recuperar avisos de lo que ya existía
+if (!get('SELECT COUNT(*) n FROM notifications').n) {
+  for (const g of all("SELECT * FROM goals WHERE status IN ('done','failed') AND report IS NOT NULL ORDER BY id")) {
+    const tasks = get('SELECT COUNT(*) n FROM tasks WHERE goal_id=?', g.id).n;
+    insert('notifications', { office_id: g.office_id, kind: tasks ? 'report' : 'reply', title: tasks ? 'Informe listo' : 'ELIOT te ha respondido', text: tasks ? g.text : g.report, goal_id: g.id, read: 0, created_at: g.finished_at || g.created_at });
+  }
+  for (const m of all("SELECT m.*, e.name FROM messages m JOIN employees e ON e.id=m.employee_id WHERE m.goal_id IS NULL AND m.role='employee' AND e.is_director=0 ORDER BY m.id"))
+    insert('notifications', { office_id: m.office_id, kind: 'chat', title: `${m.name} te ha respondido`, text: m.text, employee_id: m.employee_id, read: 0, created_at: m.created_at });
+  for (const a of all("SELECT * FROM approvals WHERE status='pending' ORDER BY id"))
+    insert('notifications', { office_id: a.office_id, kind: a.kind === 'blueprint' ? 'blueprint' : a.kind === 'question' ? 'question' : a.kind === 'report' ? 'report' : 'approval', title: a.title, text: (a.detail || '').replace(/\s*\|bp:\d+$/, ''), goal_id: a.goal_id, task_id: a.task_id, employee_id: a.employee_id, read: 0, created_at: a.created_at });
+}
 work.start();
 
 server.listen(PORT, '127.0.0.1', () => {

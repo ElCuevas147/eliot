@@ -112,6 +112,11 @@ function addColumn(table, col, def) {
 }
 addColumn('employees', 'is_temp', 'INTEGER DEFAULT 0');   // 0 fijo · 1 temporal activo · 2 temporal ya terminado
 addColumn('employees', 'goal_id', 'INTEGER');
+db.exec(`CREATE TABLE IF NOT EXISTS notifications (
+  id INTEGER PRIMARY KEY, office_id INTEGER NOT NULL, kind TEXT, title TEXT, text TEXT,
+  employee_id INTEGER, goal_id INTEGER, task_id INTEGER, read INTEGER DEFAULT 0,
+  created_at TEXT DEFAULT (datetime('now'))
+); CREATE INDEX IF NOT EXISTS idx_notif ON notifications(read, id);`);
 db.exec(`CREATE TABLE IF NOT EXISTS blueprints (
   id INTEGER PRIMARY KEY, office_id INTEGER NOT NULL, task_id INTEGER, name TEXT, client TEXT,
   json TEXT NOT NULL, created_office_id INTEGER, created_at TEXT DEFAULT (datetime('now'))
