@@ -218,7 +218,7 @@ const SKELETON = {
       <textarea id="goalText" placeholder="Escribe a ELIOT. Puedes pedirle varias cosas a la vez."></textarea>
       <div class="row">
         <select id="goalProject" class="grow" title="Proyecto">${projectOptions('', 'Toda la oficina')}</select>
-        <select id="goalImportance" title="Importante usa el mejor modelo (Opus) y gasta más"><option value="normal">Normal</option><option value="critical">Importante</option></select>
+        <select id="goalImportance" title="ELIOT decide qué modelo usar en cada tarea. Máxima calidad fuerza el mejor modelo y gasta mucho más."><option value="normal">Calidad: decide ELIOT</option><option value="critical">Máxima calidad</option></select>
         <button class="btn primary" data-action="send-goal">Enviar</button>
       </div>
     </div>`,
@@ -375,7 +375,7 @@ function costsView() {
   const org = U.byPurpose.filter(p => ['plan', 'reparto', 'revision', 'documento', 'informe', 'unir'].includes(p.purpose)).reduce((s, p) => s + (p.cost || 0), 0);
   const tips = [];
   if (org / totalP > 0.45 && saving === 'normal') tips.push('Más de la mitad del gasto se va en organizar (planificar, repartir, revisar, redactar). Con el <b>modo ahorro</b> esas partes las hace el modelo barato.');
-  if (U.byModelToday.some(m => m.model === 'opus')) tips.push('Hoy se ha usado <b>Opus</b>, el modelo más caro. Solo se usa en encargos marcados como "Importante".');
+  if (U.byModelToday.some(m => m.model === 'opus')) tips.push('Hoy se ha usado <b>Opus</b>, el modelo más caro. ELIOT solo lo usa cuando lo considera necesario o cuando eliges "Máxima calidad".');
   const claude = S.engines.find(e => e.id === 'claude');
   return `
     <h2>Tus IAs</h2>
@@ -389,7 +389,7 @@ function costsView() {
     ${S.usingNow.length ? `<div class="card">${S.usingNow.map(u => `<div class="row between small" style="padding:4px 0"><span><b>${esc(u.name)}</b> · ${esc(u.title).slice(0, 50)}</span><span class="badge">${esc(u.engine || '…')} ${esc(MODEL_NAME(u.model || ''))}</span></div>`).join('')}</div>` : '<div class="card small muted">Nadie está usando IA en este momento.</div>'}
     <h2>Modo de gasto</h2>
     <div class="pill-row" style="margin-bottom:6px">${[['normal', 'Normal'], ['ahorro', 'Ahorro'], ['maximo', 'Ahorro máximo']].map(([k, l]) => `<button class="${saving === k ? 'on' : ''}" data-action="set-saving" data-v="${k}">${l}</button>`).join('')}</div>
-    <div class="small muted">${{ normal: 'ELIOT y los jefes piensan con Sonnet. Las tareas usan Haiku salvo las complejas (Sonnet). Opus solo en encargos "Importante".', ahorro: 'Recomendado. Organizar (planificar, repartir, revisar, unir, redactar) lo hace Haiku. Las tareas usan Haiku salvo las complejas (Sonnet). Opus solo en encargos "Importante".', maximo: 'Todo lo que no esté marcado como "Importante" se hace con Haiku. Gasta mucho menos, pero la calidad baja.' }[saving]}</div>
+    <div class="small muted">${{ normal: 'ELIOT y los jefes piensan con Sonnet. Las tareas usan Haiku salvo las complejas (Sonnet). Opus solo cuando ELIOT lo ve necesario.', ahorro: 'Recomendado. Organizar (planificar, repartir, revisar, unir, redactar) lo hace Haiku. Las tareas empiezan con Haiku; si el resultado no basta, ELIOT las repite con Sonnet y, si es crítico, con Opus.', maximo: 'Todo con Haiku salvo lo crítico. Gasta lo mínimo, pero la calidad baja.' }[saving]}</div>
     ${tips.map(t => `<div class="notice" style="margin:10px 0 0">${t}</div>`).join('')}
     <h2>En qué se gasta <span class="small muted">(últimos 7 días)</span></h2>
     ${U.byPurpose.length ? U.byPurpose.map(p => `<div style="margin-bottom:8px"><div class="row between small"><span>${esc(PURPOSE[p.purpose] || p.purpose)}</span><span>${Math.round((p.cost || 0) / totalP * 100)}% · ${p.calls} llamadas</span></div><div class="meter"><i style="width:${(p.cost || 0) / totalP * 100}%;background:var(--gold)"></i></div></div>`).join('') : '<div class="small faint">Todavía no hay datos.</div>'}

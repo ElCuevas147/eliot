@@ -94,14 +94,14 @@ function mergeFiles(...lists) { return [...new Set(lists.flat().filter(Boolean))
 
 // Modo ahorro: baja el nivel de las tareas de organización (planificar, repartir, revisar, redactar) y, en ahorro máximo, todo lo no crítico.
 const DOWN = { critical: 'normal', normal: 'low', low: 'low' };
-function savingTier(officeId, tier, purpose) {
+function savingTier(officeId, tier, purpose, task) {
   const mode = getSetting(officeId, 'saving', 'ahorro');
   if (mode === 'ahorro' && ['plan', 'reparto', 'revision', 'documento', 'informe'].includes(purpose) && tier === 'normal') return 'low';
-  if (mode === 'maximo' && tier !== 'critical') return 'low';
+  if (mode === 'maximo' && tier !== 'critical' && !(task?.attempts > 1)) return 'low'; // si se está repitiendo por falta de calidad, se respeta la subida
   return tier;
 }
 async function callAI(officeId, { emp, tier, needsTools, prompt, system, cwd, task, goalId, projectId, signal, onEvent, resume, addDirs, purpose = 'trabajo' }) {
-  tier = savingTier(officeId, tier, purpose);
+  tier = savingTier(officeId, tier, purpose, task);
   const exclude = [];
   for (let attempt = 0; attempt < 3; attempt++) {
     const pick = choose(officeId, { tier, needsTools, enginePref: emp?.engine_pref, modelOverride: emp?.model_override, exclude });
@@ -266,7 +266,7 @@ B) Si es trabajo, crea tareas. El propietario puede pedir VARIAS cosas en un mis
 - Cada tarea: "empleado_id" del JEFE del departamento que corresponda (lo normal), de un empleado concreto si es algo muy pequeño, o "temporal" si no encaja en ningún departamento.
 - "proyecto": el nombre EXACTO de un proyecto de la lista si la tarea es sobre él. Si hay que crear algo nuevo (una web nueva, por ejemplo), pon "nuevo_proyecto" con un nombre corto y se creará su carpeta.
 - Máximo ${maxTasks} tareas. Una sola si basta.
-- "importancia" decide el modelo y el gasto. AHORRA: usa "low" (modelo barato, Haiku) por defecto: buscar en internet, recopilar datos, listas, resúmenes, textos cortos o medianos, emails, posts, imágenes/SVG, cambios sencillos en archivos o webs. "normal" (Sonnet) SOLO si exige razonamiento complejo, código difícil o un documento largo de mucha calidad. "critical" (Opus) SOLO si el propietario lo marca como importante o un error saldría caro.
+- "importancia" decide el modelo y el gasto. AHORRA: usa "low" (modelo barato, Haiku) por defecto: buscar en internet, recopilar datos, listas, resúmenes, textos cortos o medianos, emails, posts, imágenes/SVG, cambios sencillos en archivos o webs. "normal" (Sonnet) SOLO si exige razonamiento complejo, código difícil o un documento largo de mucha calidad. "critical" (Opus) solo cuando TÚ veas que de verdad lo necesita: decisiones de negocio caras, código en producción, contratos o dinero. El propietario no elige la calidad: la decides tú en cada tarea. Si un resultado barato no es suficiente, el sistema lo repetirá con un modelo mejor automáticamente, así que empieza barato.
 - "necesita_herramientas": true si debe buscar en internet o leer/crear archivos.
 - "requiere_aprobacion": true si implica publicar, contactar a terceros, gastar dinero o tocar algo en producción.
 - En "respuesta" puedes además decirle al propietario en una frase cómo lo has repartido.
@@ -485,7 +485,8 @@ async function runTask(officeId, taskId) {
 
   if (!res.ok) {
     if (cur.attempts < cur.max_attempts) {
-      update('tasks', taskId, { status: 'pending', error: res.error, feedback: `El intento anterior falló con este error: ${res.error}` });
+      const up = res.rateLimited ? null : escalate(officeId, t, 'el intento anterior falló');
+      update('tasks', taskId, { status: 'pending', error: res.error, feedback: `El intento anterior falló con este error: ${res.error}`, ...(up ? { importance: up } : {}) });
       setEmp(emp.id, 'error', res.error?.slice(0, 80));
       log(officeId, { employee_id: emp.id, task_id: taskId, kind: 'error', text: `${emp.name} tuvo un error (se reintentará): ${res.error}` });
     } else {
@@ -535,7 +536,8 @@ async function reviewTask(officeId, taskId) {
     if (!quiet) notify(officeId, { kind: 'done', title: `${emp?.name} ha terminado: ${t.title}`, text: (t.result || '').slice(0, 400), employee_id: t.employee_id, goal_id: t.goal_id, task_id: taskId });
     detectBlueprint(officeId, t.result, { taskId, goalId: t.goal_id, employeeId: t.employee_id });
   } else if (verdict.aprobado === false && t.attempts < t.max_attempts) {
-    update('tasks', taskId, { status: 'pending', review: verdict.comentario, feedback: verdict.comentario });
+    const up = escalate(officeId, t, 'la revisión pidió más calidad');
+    update('tasks', taskId, { status: 'pending', review: verdict.comentario, feedback: verdict.comentario, ...(up ? { importance: up } : {}) });
     log(officeId, { employee_id: dir.id, task_id: taskId, kind: 'review', text: `${dir.name} pide correcciones a ${emp?.name}: ${verdict.comentario}` });
     return;
   } else {
@@ -545,6 +547,16 @@ async function reviewTask(officeId, taskId) {
     if (!quiet) notify(officeId, { kind: 'done', title: `${emp?.name} ha terminado: ${t.title}`, text: (t.result || '').slice(0, 400), employee_id: t.employee_id, goal_id: t.goal_id, task_id: taskId });
   }
   if (t.parent_id) checkParent(officeId, t.parent_id); else checkGoal(officeId, t.goal_id);
+}
+
+// Subir de modelo cuando lo barato no basta: Haiku → Sonnet → (solo si es crítico) Opus
+function escalate(officeId, t, why) {
+  const goal = t.goal_id ? get('SELECT importance FROM goals WHERE id=?', t.goal_id) : null;
+  const next = t.importance === 'low' ? 'normal' : t.importance === 'normal' && (goal?.importance === 'critical' || t.attempts >= 2) ? 'critical' : null;
+  if (!next) return null;
+  const name = { normal: 'Sonnet', critical: 'Opus' }[next];
+  log(officeId, { task_id: t.id, employee_id: t.employee_id, goal_id: t.goal_id, kind: 'review', text: `⬆️ "${t.title}" se repite con ${name} porque ${why}` });
+  return next;
 }
 
 // ---------- 4b. Jefes de departamento: repartir y unir ----------
