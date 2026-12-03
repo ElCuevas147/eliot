@@ -6,7 +6,7 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 const money = n => (n || 0) < 0.01 && n > 0 ? '<0,01 $' : (n || 0).toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' $';
 const when = s => { if (!s) return ''; const d = new Date(s.includes('T') ? s : s.replace(' ', 'T') + 'Z'); return d.toLocaleString('es-ES', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }); };
 const hhmm = s => { const d = new Date(s.includes('T') ? s : s.replace(' ', 'T') + 'Z'); return d.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }); };
-const TASK_ST = { pending: 'En cola', awaiting_approval: 'Esperando tu OK', running: 'En marcha', reviewing: 'En revisión', done: 'Hecha', failed: 'Fallida', cancelled: 'Cancelada', paused: 'Pausada' };
+const TASK_ST = { delegated: 'Repartida al equipo', pending: 'En cola', awaiting_approval: 'Esperando tu OK', running: 'En marcha', reviewing: 'En revisión', done: 'Hecha', failed: 'Fallida', cancelled: 'Cancelada', paused: 'Pausada' };
 const GOAL_ST = { planning: 'Planificando', needs_info: 'ELIOT pregunta', running: 'En marcha', reporting: 'Preparando informe', done: 'Terminado', failed: 'Con problemas', cancelled: 'Cancelado' };
 const TIER = { auto: 'Automático (según la tarea)', low: 'Sencillo (lo más barato)', normal: 'Normal', critical: 'Importante (el mejor modelo)' };
 const IMPORTANCE = { low: 'Sencilla', normal: 'Normal', critical: 'Importante' };
@@ -239,6 +239,7 @@ const LIVE = {
         ${ts.length ? `<div class="progress"><i style="width:${Math.round(done / ts.length * 100)}%"></i></div>` : ''}
         ${g.status === 'needs_info' ? `<div class="row" style="margin-top:8px"><input type="text" class="grow" id="ans${g.id}" placeholder="Responde a ELIOT…"><button class="btn gold sm" data-action="answer-goal" data-id="${g.id}">Responder</button></div>` : ''}
         <div class="row" style="margin-top:8px">${ts.length || g.report !== g.last_reply ? `<button class="btn sm" data-action="view-goal" data-id="${g.id}">${ts.length && g.report ? '📋 Ver informe' : 'Ver detalle'}</button>` : ''}
+        <a class="btn sm" href="/informe/${g.id}.pdf" target="_blank" rel="noopener">📄 PDF</a>
         ${['planning', 'running', 'needs_info'].includes(g.status) ? `<button class="btn sm ghost" data-action="cancel-goal" data-id="${g.id}">Cancelar</button>` : ''}</div>
       </div>`;
     }).join('');
@@ -256,7 +257,10 @@ const LIVE = {
         ${a.kind === 'report' ? `<div class="row"><button class="btn sm gold" data-action="view-goal" data-id="${a.goal_id}">📋 Ver informe</button><button class="btn sm" data-action="approve" data-id="${a.id}">✔ Visto, está bien</button><button class="btn sm" data-action="report-changes" data-id="${a.id}">✏️ Pedir cambios</button></div>` : ''}
       </div>`).join('') : '';
     const f = document.querySelector('#taskFilter .on')?.dataset.f || 'active';
-    const list = S.tasks.filter(t => f === 'all' || (f === 'active' && !['done', 'failed', 'cancelled'].includes(t.status)) || (f === 'done' && t.status === 'done') || (f === 'failed' && ['failed', 'cancelled'].includes(t.status)));
+    const ordered = [];
+    for (const t of S.tasks.filter(x => !x.parent_id)) { ordered.push(t); ordered.push(...S.tasks.filter(c => c.parent_id === t.id).sort((a, b) => a.id - b.id)); }
+    for (const t of S.tasks) if (!ordered.includes(t)) ordered.push(t);
+    const list = ordered.filter(t => f === 'all' || (f === 'active' && !['done', 'failed', 'cancelled'].includes(t.status)) || (f === 'done' && t.status === 'done') || (f === 'failed' && ['failed', 'cancelled'].includes(t.status)));
     $('#taskList').innerHTML = list.length ? list.map(taskRow).join('') : `<div class="empty">Nada por aquí.</div>`;
   },
   activity() {
@@ -287,8 +291,8 @@ const LIVE = {
 };
 
 function taskRow(t) {
-  return `<div class="task">
-    <div class="t">${esc(t.title)}</div><span class="badge s-${t.status}">${TASK_ST[t.status] || t.status}</span>
+  return `<div class="task" ${t.parent_id ? 'style="margin-left:18px;border-left:3px solid var(--line2);padding-left:8px"' : ''}>
+    <div class="t">${t.kind === 'dept' ? '🏢 ' : t.parent_id ? '↳ ' : ''}${esc(t.title)}</div><span class="badge s-${t.status}">${TASK_ST[t.status] || t.status}</span>
     <div class="meta"><span>👤 ${esc(empName(t.employee_id))}</span><span>${IMPORTANCE[t.importance] || ''}</span>${t.engine ? `<span>🤖 ${esc(t.engine)} ${esc(t.model || '')}</span>` : ''}${t.cost_usd ? `<span>${money(t.cost_usd)}</span>` : ''}${t.attempts > 1 ? `<span>intento ${t.attempts}</span>` : ''}<span>${when(t.created_at)}</span></div>
     ${t.error && t.status !== 'done' ? `<div class="meta k-error">${esc(t.error).slice(0, 200)}</div>` : ''}
     <div class="meta">
@@ -363,7 +367,7 @@ function settingsSkeleton() {
     <div class="field"><label>Nombre de la oficina</label><input type="text" id="set_name" value="${esc(S.office.name)}"></div>
     <button class="btn gold" data-action="save-settings">Guardar ajustes</button>
     <h2>Equipo</h2>
-    <div class="row"><button class="btn sm gold" data-action="new-employee">＋ Contratar empleado</button><button class="btn sm" data-action="new-department">＋ Nuevo departamento</button><button class="btn sm" data-action="apply-jefe">♻️ Reorganizar: jefe + 4</button></div>
+    <div class="row"><button class="btn sm gold" data-action="new-employee">＋ Contratar empleado</button><button class="btn sm" data-action="new-department">＋ Nuevo departamento</button><button class="btn sm" data-action="apply-jefe">♻️ Reorganizar: jefe + 4</button><button class="btn sm gold" data-action="ensure-teams">👥 Completar equipos (jefe + 2 por departamento)</button></div>
     <div class="field" style="margin-top:10px"><label>Ayudantes temporales máximos por encargo</label><input type="number" id="set_temps" min="0" max="6" value="${st.max_temps ?? 3}"></div>
     <h2>Conexiones externas</h2>
     ${S.integrations.map(i => `<div class="card small"><b>${esc(i.label)}</b> <span class="badge ${i.state === 'bloqueado' ? 's-failed' : 's-pending'}">${i.state === 'bloqueado' ? 'Bloqueado' : 'Pendiente de configurar'}</span><div class="muted">${esc(i.note)}</div></div>`).join('')}
@@ -397,7 +401,8 @@ function renderDrawerHeader() {
   const dept = S.departments.find(d => d.id === e.department_id);
   $('#dHead').innerHTML = `<div class="avatar" style="background:${esc(e.color || '#64748b')}"></div>
     <div class="grow"><div style="font-weight:700;font-size:16px">${esc(e.name)} ${e.is_director ? '👑' : ''}</div>
-    <div class="small muted">${esc(e.role || '')}${dept ? ' · ' + esc(dept.name) : ''}</div>
+    <div class="small muted">${e.is_head ? '⭐ Jefe de departamento · ' : ''}${esc(e.role || '')}${dept ? ' · ' + esc(dept.name) : ''}</div>
+    ${e.is_head ? `<div class="small faint">Equipo: ${S.employees.filter(x => x.department_id === e.department_id && !x.is_head && x.is_temp !== 2).map(x => esc(x.name)).join(', ') || '—'}</div>` : ''}
     <div class="small" style="color:${st.color}">● ${st.label}${e.status_detail ? ' — ' + esc(e.status_detail).slice(0, 70) : ''}</div></div>
     <div class="row" style="flex-direction:column;align-items:flex-end;gap:4px">
       <div class="row"><button class="btn sm" data-action="emp-task">＋ Tarea</button>
@@ -462,11 +467,11 @@ function closeModal() { if (!$('#modal').dataset.locked) $('#modal').classList.a
 async function viewGoal(id) {
   const g = await api(`goals/${id}`);
   modal(`<div class="row between"><h1>Encargo</h1><button class="btn ghost" data-action="close-modal">✕</button></div>
-    <p>${esc(g.text)}</p><span class="badge s-${g.status}">${GOAL_ST[g.status]}</span>
+    <p>${esc(g.text)}</p><span class="badge s-${g.status}">${GOAL_ST[g.status]}</span> <a class="btn sm gold" href="/informe/${g.id}.pdf" target="_blank" rel="noopener">📄 Informe completo en PDF</a> <a class="btn sm" href="/informe/${g.id}" target="_blank" rel="noopener">🌐 Verlo en el navegador</a>
     ${g.report ? `<h2>Informe de ELIOT</h2><div class="card md">${md(g.report)}</div>` : ''}
     <h2>Conversación</h2>${g.messages.map(m => `<div class="msg ${m.role}" style="margin-bottom:6px"><div class="who">${m.role === 'owner' ? 'Tú' : 'ELIOT'}</div><div class="md">${md(m.text)}</div></div>`).join('')}
     <h2>Tareas (${g.tasks.length})</h2>
-    ${g.tasks.map(t => `<div class="card"><div class="row between"><b>${esc(t.title)}</b><span class="badge s-${t.status}">${TASK_ST[t.status]}</span></div>
+    ${g.tasks.map(t => `<div class="card" ${t.parent_id ? 'style="margin-left:22px;border-left:3px solid var(--line2)"' : ''}><div class="row between"><b>${t.kind === 'dept' ? '🏢 ' : t.parent_id ? '↳ ' : ''}${esc(t.title)}</b><span class="badge s-${t.status}">${TASK_ST[t.status]}</span></div>
       <div class="small muted">👤 ${esc(t.emp)} · ${IMPORTANCE[t.importance]}${t.engine ? ` · 🤖 ${esc(t.engine)} ${esc(t.model || '')}` : ''} · ${money(t.cost_usd)}${t.depends_on.length ? ' · usa el trabajo de: ' + t.depends_on.map(d => esc(g.tasks.find(x => x.id === d)?.emp || '')).join(', ') : ''}</div>
       ${t.review ? `<div class="small" style="margin-top:6px">🔍 ${esc(t.review)}</div>` : ''}
       ${t.error ? `<div class="small k-error">${esc(t.error)}</div>` : ''}
@@ -762,6 +767,7 @@ const ACTIONS = {
     closeModal(); await refresh(); openDrawer(r.id, 'profile');
   },
   'apply-jefe': async () => { if (confirm('Esto sustituye a todo el equipo actual por: ELIOT (jefe) + Valeria, Carla, Lucía y Álex. Los proyectos, encargos e historial se conservan. ¿Seguir?')) { await post('apply-template', { template: 'jefe' }); toast('Oficina reorganizada'); location.reload(); } },
+  'ensure-teams': async () => { const r = await post('ensure-teams'); toast(r.added.length ? '👥 Contratados: ' + esc(r.added.join(', ')) : 'Los equipos ya estaban completos'); refresh(); },
   'new-department': async () => { const n = prompt('Nombre del departamento'); if (n) { await post('departments', { name: n }); refresh(); } },
   'backup': async () => { const r = await post('backup'); toast('Copia guardada: ' + esc(r.file)); },
   'changes': async () => {

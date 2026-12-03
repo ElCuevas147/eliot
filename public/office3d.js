@@ -109,6 +109,7 @@ class Agent {
     const torso = new THREE.Mesh(new THREE.CapsuleGeometry(0.22, 0.38, 4, 10), shirt); torso.position.y = 1.2; torso.scale.z = 0.7; torso.castShadow = true; this.body.add(torso);
     if (emp.is_director) { this.body.add(box(0.06, 0.32, 0.02, mat('tie', 0xd4a017), 0, 1.28, 0.16)); }
     if (emp.is_temp) { this.body.add(box(0.12, 0.08, 0.02, mat('badge', 0xfbbf24), 0.1, 1.35, 0.16)); }
+    if (emp.is_head) { this.body.add(box(0.06, 0.3, 0.02, mat('headtie', 0x111827), 0, 1.28, 0.16)); this.body.add(box(0.1, 0.06, 0.02, mat('star', 0xfacc15, { emissive: 0xfacc15, emissiveIntensity: 0.4 }), -0.12, 1.38, 0.16)); }
     this.head = new THREE.Group(); this.head.position.y = 1.68; this.body.add(this.head);
     const head = new THREE.Mesh(new THREE.SphereGeometry(0.17, 16, 12), skin); head.castShadow = true; this.head.add(head);
     const hair = new THREE.Mesh(new THREE.SphereGeometry(0.18, 16, 8, 0, Math.PI * 2, 0, Math.PI / 2), hairM); hair.position.y = 0.02; hair.rotation.x = -0.25; this.head.add(hair);
@@ -368,11 +369,21 @@ export class Office3D {
       const sign = labelSign(d.name, d.color || '#64748b', 5.6, 1.25); sign.position.set(cx, 3.4, z0 + 0.4); sign.rotation.x = -0.35; W0.add(sign);
       
       W0.add(box(0.02, 0.9, 0.02, mat('wire', 0x111111), cx - 2.4, 4.4, z0 + 0.4)); W0.add(box(0.02, 0.9, 0.02, mat('wire', 0x111111), cx + 2.4, 4.4, z0 + 0.4));
-      const emps = s.employees.filter(e => e.department_id === d.id && !e.is_director && e.is_temp !== 2);
+      const all = s.employees.filter(e => e.department_id === d.id && !e.is_director && e.is_temp !== 2);
+      const head = all.find(e => e.is_head);
+      const emps = all.filter(e => e !== head);
+      if (head) {
+        // mesa del jefe al frente de la isla, mirando a su equipo
+        const hz = z0 + podD - 1.25;
+        const hd = desk(true); hd.scale.set(1.25, 1, 1.1); hd.position.set(cx, 0, hz); W0.add(hd);
+        const hc = chair(0x111827); hc.position.set(cx, 0, hz + 0.85); W0.add(hc);
+        this.spots.desk.set(head.id, spot('desk', cx, hz + 0.85, Math.PI, true, { via: [P(cx + 1.2, hz + 0.85)], node: `${cx},${corridorZ[r + 1]}`, screen: hd.userData.screen }));
+        this.spots.visit.set(head.id, spot('visit', cx - 1.2, hz + 0.3, Math.PI / 2, false, { via: [P(cx - 1.2, hz + 0.9)], node: `${cx},${corridorZ[r + 1]}` }));
+      }
       const slots = Math.max(2, Math.min(6, emps.length));
       for (let k = 0; k < slots; k++) {
         const side = k % 2 === 0 ? -1 : 1, row = Math.floor(k / 2);
-        const dx = cx + side * 2.2, dz = z0 + 1.8 + row * 2.2;
+        const dx = cx + side * 2.2, dz = z0 + 1.5 + row * (slots > 4 ? 1.75 : 2.1);
         const dk = desk(true); dk.position.set(dx, 0, dz); dk.rotation.y = side < 0 ? Math.PI / 2 : -Math.PI / 2; W0.add(dk);
         const ch = chair(0x1f2937); ch.position.set(cx + side * 1.35, 0, dz); ch.rotation.y = side < 0 ? Math.PI / 2 : -Math.PI / 2; W0.add(ch);
         if (emps[k]) {
@@ -514,7 +525,7 @@ export class Office3D {
     if (!home) return;
     if (BUSY.has(st) || st === 'error') {
       // ELIOT revisando: va a la mesa del empleado
-      if (st === 'reviewing' && e.is_director) {
+      if (st === 'reviewing' && (e.is_director || e.is_head)) {
         const who = [...this.agents.values()].find(o => !o.emp.is_director && e.status_detail && e.status_detail.includes(o.emp.name));
         const v = who && this.spots.visit.get(who.id);
         if (v) { a.activity = 'review'; return a.goTo(v); }
@@ -644,7 +655,7 @@ export class Office3D {
       else if (a.leaving) bubble = '👋 Hasta luego';
       else if (actIcon && !a.path.length) bubble = actIcon;
       const f = this.flash.get(a.id), flashing = f && performance.now() - f < 900;
-      const html = `${bubble ? `<div class="o3-bubble s-${st}">${bubble}</div>` : ''}<div class="o3-name ${this.selected === a.id ? 'sel' : ''} ${flashing ? 'flash' : ''}"><i style="background:${info.color}"></i>${esc(e.name)}${e.is_temp ? ' <span>temporal</span>' : ''}</div>`;
+      const html = `${bubble ? `<div class="o3-bubble s-${st}">${bubble}</div>` : ''}<div class="o3-name ${this.selected === a.id ? 'sel' : ''} ${flashing ? 'flash' : ''}"><i style="background:${info.color}"></i>${esc(e.name)}${e.is_head ? ' <span>jefe</span>' : ''}${e.is_temp ? ' <span>temporal</span>' : ''}</div>`;
       if (a._html !== html) { a.label.innerHTML = html; a._html = html; }
     }
   }

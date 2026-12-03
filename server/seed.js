@@ -1,5 +1,5 @@
 // Plantilla inicial de oficina (departamentos + empleados) y permisos de herramientas.
-import { insert, setSetting, run } from './db.js';
+import { insert, setSetting, run, all, get } from './db.js';
 import { DEFAULT_ROUTING } from './engines/index.js';
 
 // Herramientas que se pueden autorizar a un empleado (nombres en lenguaje llano).
@@ -9,7 +9,12 @@ export const TOOLS = {
   web:      { label: 'Buscar y leer páginas web', claude: ['WebSearch', 'WebFetch'], allow: ['WebSearch', 'WebFetch'] },
   terminal: { label: 'Ejecutar comandos de desarrollo', claude: ['Bash'],
     allow: ['Bash(npm *)', 'Bash(npx *)', 'Bash(node *)', 'Bash(pnpm *)', 'Bash(python *)', 'Bash(python3 *)', 'Bash(git status*)', 'Bash(git diff*)', 'Bash(git log*)', 'Bash(git add*)', 'Bash(git commit*)', 'Bash(ls*)', 'Bash(dir*)', 'Bash(cat *)', 'Bash(mkdir *)'] },
+  sistema:  { label: 'Control total del ordenador (cualquier comando y archivo)', claude: ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep'],
+    allow: ['Bash', 'Read(//**)', 'Edit(//**)', 'Write(//**)'] },
 };
+// Con control total solo se bloquea lo catastrófico.
+export const CATASTROPHIC_DENY = ['Bash(sudo *)', 'Bash(rm -rf /)', 'Bash(rm -rf /*)', 'Bash(rm -rf ~)', 'Bash(rm -rf ~/)', 'Bash(rm -rf ~/*)', 'Bash(rm -rf $HOME*)', 'Bash(mkfs*)', 'Bash(diskutil erase*)', 'Bash(dd if=*)', 'Bash(shutdown*)', 'Bash(reboot*)', 'Bash(halt*)', 'Bash(git push --force*)', 'Bash(git push -f*)', 'Bash(format *)'];
+export const HEAD_TOOLS = ['leer', 'escribir', 'web', 'terminal', 'sistema'];
 // Siempre prohibido sin pasar por el propietario.
 export const ALWAYS_DENY = ['Bash(rm *)', 'Bash(rmdir *)', 'Bash(del *)', 'Bash(git push*)', 'Bash(git reset --hard*)', 'Bash(curl *)', 'Bash(wget *)', 'Bash(sudo *)', 'Bash(npm publish*)', 'Bash(vercel *)', 'Bash(ssh *)', 'Bash(scp *)'];
 
@@ -67,6 +72,58 @@ const EMPLOYEES_JEFE = [
     tools: T('leer', 'escribir', 'web'), tier: 'auto', color: '#ec4899', alex: true },
 ];
 
+// Equipo de cada departamento (2 agentes bajo el jefe).
+export const TEAM_PRESETS = {
+  marketing: [
+    { name: 'Nora', role: 'Diseñadora gráfica y web', specialty: 'Identidad visual, maquetas, banners y diseño de webs', tools: ['leer', 'escribir', 'web'], color: '#c084fc' },
+    { name: 'Leo', role: 'Creador de contenido', specialty: 'Redes sociales, copys, calendarios y guiones cortos', tools: ['leer', 'escribir', 'web'], color: '#d8b4fe' },
+  ],
+  ventas: [
+    { name: 'Diego', role: 'Prospección y redacción comercial', specialty: 'Emails, mensajes, guiones de llamada y listas de contactos', tools: ['leer', 'escribir', 'web'], color: '#f87171' },
+    { name: 'Paula', role: 'Presupuestos y seguimiento', specialty: 'Presupuestos, propuestas, CRM y seguimiento de clientes', tools: ['leer', 'escribir', 'web'], color: '#fca5a5' },
+  ],
+  investigacion: [
+    { name: 'Hugo', role: 'Analista de datos', specialty: 'Tablas, comparativas, números y conclusiones', tools: ['leer', 'escribir', 'web'], color: '#60a5fa' },
+    { name: 'Irene', role: 'Investigadora de mercado', specialty: 'Competencia, clientes potenciales y fuentes', tools: ['leer', 'escribir', 'web'], color: '#93c5fd' },
+  ],
+  oficinas: [
+    { name: 'Sara', role: 'Consultora de procesos', specialty: 'Analizar negocios de clientes y diseñar sus puestos', tools: ['leer', 'escribir', 'web'], color: '#f472b6' },
+    { name: 'Marco', role: 'Técnico de implantación', specialty: 'Instalar y configurar oficinas, scripts y pruebas', tools: ['leer', 'escribir', 'web', 'terminal'], color: '#f9a8d4' },
+  ],
+};
+const NAME_POOL = ['Martina', 'Pablo', 'Sofía', 'Javier', 'Elena', 'Andrés', 'Clara', 'Rubén', 'Alba', 'Gonzalo', 'Noelia', 'Iván', 'Marta', 'Adrián', 'Laura', 'Sergio', 'Carmen', 'Óscar', 'Lidia', 'Raúl', 'Beatriz', 'Tomás', 'Celia', 'Bruno'];
+
+// Garantiza 1 jefe + al menos 2 agentes en cada departamento (sin borrar a nadie).
+export function ensureTeams(officeId, minTeam = 2) {
+  const used = new Set(all('SELECT name FROM employees WHERE office_id=?', officeId).map(e => e.name));
+  const freeName = () => NAME_POOL.find(n => !used.has(n)) || `Agente ${used.size + 1}`;
+  const changes = [];
+  for (const d of all("SELECT * FROM departments WHERE office_id=? AND key NOT IN ('direccion','apoyo') ORDER BY sort, id", officeId)) {
+    const emps = all('SELECT * FROM employees WHERE office_id=? AND department_id=? AND is_director=0 AND is_temp=0 ORDER BY id', officeId, d.id);
+    let head = emps.find(e => e.is_head);
+    if (!head && emps.length) { head = emps[0]; }
+    if (!head) {
+      const name = freeName(); used.add(name);
+      const id = insert('employees', { office_id: officeId, department_id: d.id, name, role: `Jefe de ${d.name}`, specialty: d.description || d.name, functions: `Dirige el departamento de ${d.name}: reparte el trabajo entre su equipo, lo revisa y entrega el resultado a ELIOT.`, tools: HEAD_TOOLS, approval_tools: [], tier: 'auto', color: d.color, is_head: 1, instructions: '', objectives: '' });
+      head = { id, name }; changes.push(`${name} (nuevo jefe de ${d.name})`);
+    }
+    run('UPDATE employees SET is_head=CASE WHEN id=? THEN 1 ELSE 0 END WHERE office_id=? AND department_id=? AND is_temp=0', head.id, officeId, d.id);
+    run('UPDATE employees SET tools=?, approval_tools=? WHERE id=?', JSON.stringify(HEAD_TOOLS), '[]', head.id);
+    const cur = get('SELECT role FROM employees WHERE id=?', head.id);
+    if (cur && !/jef/i.test(cur.role || '')) run('UPDATE employees SET role=? WHERE id=?', `Jefe de ${d.name}`, head.id);
+    let team = emps.filter(e => e.id !== head.id).length;
+    const presets = [...(TEAM_PRESETS[d.key] || [])].filter(p => !used.has(p.name));
+    while (team < minTeam) {
+      const p = presets.shift() || { name: freeName(), role: `Agente de ${d.name}`, specialty: d.description || d.name, tools: ['leer', 'escribir', 'web'], color: d.color };
+      used.add(p.name);
+      insert('employees', { office_id: officeId, department_id: d.id, name: p.name, role: p.role, specialty: p.specialty, personality: 'Trabajador, concreto y colaborativo.',
+        functions: `${p.specialty}. Trabaja bajo la dirección del jefe de ${d.name}.`, tools: p.tools, approval_tools: [], tier: 'auto', color: p.color || d.color, instructions: '', objectives: '' });
+      changes.push(`${p.name} (${d.name})`); team++;
+    }
+  }
+  return changes;
+}
+
 // Perfiles de ayudantes temporales que ELIOT puede contratar.
 export const TEMP_PROFILES = {
   desarrollador: { role: 'Desarrollador web (temporal)', specialty: 'Webs y apps: HTML, CSS, JavaScript, React, WordPress', tools: ['leer', 'escribir', 'web', 'terminal'], color: '#10b981' },
@@ -90,7 +147,7 @@ export const BLUEPRINT_EXAMPLE = {
 };
 export const ALEX_INSTRUCTIONS = `Cuando diseñes una oficina para un cliente, además de la explicación y el presupuesto, incluye SIEMPRE al final de tu respuesta el diseño en un bloque de código que empiece por \`\`\`json con exactamente este formato (en español, sin comentarios):
 ${JSON.stringify(BLUEPRINT_EXAMPLE, null, 2)}
-Reglas del diseño: entre 2 y 8 empleados con funciones reales y sin redundancias; herramientas posibles: "leer", "escribir", "web", "terminal" (terminal solo para perfiles técnicos); cada empleado en uno de los departamentos definidos. Con ese bloque, el propietario podrá crear la oficina con un clic y entregársela al cliente.`;
+Reglas del diseño: en cada departamento, el PRIMER empleado es el jefe de departamento y debe haber al menos 2 empleados más a su cargo; funciones reales y sin redundancias; herramientas posibles: "leer", "escribir", "web", "terminal" (terminal solo para perfiles técnicos); cada empleado en uno de los departamentos definidos. Con ese bloque, el propietario podrá crear la oficina con un clic y entregársela al cliente.`;
 
 const HEX = /^#[0-9a-f]{6}$/i;
 const txt = (v, n = 2000) => String(v ?? '').slice(0, n);
@@ -129,6 +186,8 @@ export function officeFromBlueprint(bp, owner = '') {
   for (const e of bp.empleados) insert('employees', { office_id: officeId, department_id: ids[e.departamento], name: e.nombre, role: e.cargo, specialty: e.especialidad,
     personality: e.personalidad, functions: e.funciones, instructions: e.instrucciones, objectives: e.objetivos, tools: e.herramientas, approval_tools: [], tier: 'auto', color: e.color });
   for (const p of bp.proyectos) insert('projects', { office_id: officeId, name: p.nombre, description: p.descripcion });
+  ensureTeams(officeId);
+  setSetting(officeId, 'concurrency', 6);
   return officeId;
 }
 
@@ -141,7 +200,10 @@ export function applyJefeTemplate(officeId) {
     const { dept, alex, ...rest } = e;
     insert('employees', { office_id: officeId, department_id: ids[dept], ...rest, approval_tools: [], instructions: alex ? ALEX_INSTRUCTIONS : '', objectives: '' });
   }
-  setSetting(officeId, 'concurrency', 4);
+  run("UPDATE employees SET is_head=1 WHERE office_id=? AND is_director=0", officeId);
+  for (const [n, r] of [['Valeria', 'Jefa de Diseño y marketing'], ['Carla', 'Jefa de Ventas'], ['Lucía', 'Jefa de Investigación comercial'], ['Álex', 'Jefe de Creación de oficinas']]) run('UPDATE employees SET role=? WHERE office_id=? AND name=?', r, officeId, n);
+  ensureTeams(officeId);
+  setSetting(officeId, 'concurrency', 6);
   setSetting(officeId, 'max_temps', 3);
 }
 const EMPLOYEES = [

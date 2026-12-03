@@ -8,8 +8,9 @@ import { fileURLToPath } from 'node:url';
 import { db, DATA_DIR, DB_PATH, all, get, run, insert, update, getSetting, setSetting, parseJSON } from './db.js';
 import { addClient, changed, log } from './bus.js';
 import { detectAll, status as engineStatus, engines, DEFAULT_ROUTING } from './engines/index.js';
-import { seedOffice, applyJefeTemplate, GLOBAL_INSTRUCTIONS, TOOLS, INTEGRATIONS, parseBlueprint, officeFromBlueprint, ALEX_INSTRUCTIONS } from './seed.js';
+import { seedOffice, applyJefeTemplate, ensureTeams, GLOBAL_INSTRUCTIONS, TOOLS, INTEGRATIONS, parseBlueprint, officeFromBlueprint, ALEX_INSTRUCTIONS } from './seed.js';
 import * as work from './work.js';
+import { reportHTML, makePDF } from './pdf.js';
 
 const PORT = Number(process.env.ELIOT_PORT || 4700);
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
@@ -200,6 +201,13 @@ async function api(req, res, url) {
       return send(res, 200, { id: oid });
     }
   }
+  if (p === '/api/ensure-teams' && m === 'POST') {
+    backup('antes-de-equipos');
+    const added = ensureTeams(officeId);
+    if (getSetting(officeId, 'concurrency', 3) < 6) setSetting(officeId, 'concurrency', 6);
+    log(officeId, { kind: 'info', text: `👥 Equipos completados: ${added.length ? 'contratados ' + added.join(', ') : 'ya estaban completos'}` });
+    return send(res, 200, { added });
+  }
   if (p === '/api/alex-instructions' && m === 'POST') {
     const a = get("SELECT * FROM employees WHERE office_id=? AND name='Álex'", officeId);
     if (a) update('employees', a.id, { instructions: ALEX_INSTRUCTIONS });
@@ -340,6 +348,21 @@ const server = http.createServer(async (req, res) => {
   if (req.method !== 'GET' && req.headers.origin && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.origin)) { res.writeHead(403); return res.end('Origen no permitido'); }
   try {
     if (url.pathname.startsWith('/api/')) return await api(req, res, url);
+    const inf = url.pathname.match(/^\/informe\/(\d+)(\.pdf)?$/);
+    if (inf) {
+      const gid = Number(inf[1]);
+      if (!get('SELECT id FROM goals WHERE id=?', gid)) { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }); return res.end('Informe no encontrado'); }
+      if (inf[2]) {
+        const g = get('SELECT status FROM goals WHERE id=?', gid);
+        const file = await makePDF(gid); // se regenera para reflejar el estado actual
+        if (file && fs.existsSync(file)) {
+          res.writeHead(200, { 'content-type': 'application/pdf', 'content-disposition': `inline; filename="ELIOT-informe-${gid}.pdf"`, 'cache-control': 'no-store' });
+          return fs.createReadStream(file).pipe(res);
+        }
+      }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      return res.end(reportHTML(gid) + (inf[2] ? '<script>setTimeout(()=>print(),400)</script>' : ''));
+    }
     let f = path.normalize(path.join(PUBLIC, decodeURIComponent(url.pathname)));
     if (!f.startsWith(PUBLIC)) { res.writeHead(403); return res.end(); }
     if (!fs.existsSync(f) || fs.statSync(f).isDirectory()) f = path.join(PUBLIC, 'index.html');

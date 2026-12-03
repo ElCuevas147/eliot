@@ -112,6 +112,11 @@ function addColumn(table, col, def) {
 }
 addColumn('employees', 'is_temp', 'INTEGER DEFAULT 0');   // 0 fijo · 1 temporal activo · 2 temporal ya terminado
 addColumn('employees', 'goal_id', 'INTEGER');
+addColumn('employees', 'is_head', 'INTEGER DEFAULT 0');      // jefe de departamento
+addColumn('tasks', 'parent_id', 'INTEGER');
+addColumn('goals', 'pdf', 'TEXT');                  // subtarea de un jefe de departamento
+addColumn('tasks', 'kind', "TEXT DEFAULT 'work'");           // dept (encargo a un departamento) | work
+addColumn('tasks', 'phase', 'TEXT');                         // null | solo | consolidate
 db.exec(`CREATE TABLE IF NOT EXISTS notifications (
   id INTEGER PRIMARY KEY, office_id INTEGER NOT NULL, kind TEXT, title TEXT, text TEXT,
   employee_id INTEGER, goal_id INTEGER, task_id INTEGER, read INTEGER DEFAULT 0,

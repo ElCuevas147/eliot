@@ -5,8 +5,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { all, get, run, insert, update, getSetting, setSetting, parseJSON } from './db.js';
 import { emit, changed, log, notify } from './bus.js';
+import { makePDF, pdfLink } from './pdf.js';
 import { engines, choose, TIER_LABEL } from './engines/index.js';
-import { TOOLS, ALWAYS_DENY, TEMP_PROFILES, parseBlueprint } from './seed.js';
+import { TOOLS, ALWAYS_DENY, CATASTROPHIC_DENY, TEMP_PROFILES, parseBlueprint } from './seed.js';
 
 const RANK = { low: 0, normal: 1, critical: 2 };
 const maxTier = (a, b) => (RANK[a] ?? 1) >= (RANK[b] ?? 1) ? a : b;
@@ -53,7 +54,7 @@ function toolsFor(emp) {
     t.claude.forEach(x => claudeTools.add(x));
     t.allow.forEach(x => allow.add(x));
   }
-  return { tools: [...claudeTools], allow: [...allow], deny: ALWAYS_DENY, keys };
+  return { tools: [...claudeTools], allow: [...allow], deny: keys.includes('sistema') ? CATASTROPHIC_DENY : ALWAYS_DENY, keys };
 }
 
 function systemFor(officeId, emp, project) {
@@ -88,7 +89,7 @@ async function callAI(officeId, { emp, tier, needsTools, prompt, system, cwd, ta
     const res = await engines[pick.engine].run({
       prompt, system, model: pick.model, cwd, signal, onEvent, timeoutMs,
       tools: needsTools ? t.tools : [], allow: needsTools ? t.allow : [], deny: t.deny,
-      resume: pick.engine === 'claude' ? resume : null, addDirs,
+      resume: pick.engine === 'claude' ? resume : null, addDirs: [...(addDirs || []), ...(needsTools && t.keys.includes('sistema') ? [os.homedir()] : [])],
     });
     res.engine = pick.engine; res.model = res.model || pick.model || 'por defecto'; res.reason = pick.reason;
     if (res.tokens_in || res.tokens_out || res.cost_usd) {
@@ -145,9 +146,9 @@ function createProjectFolder(officeId, name) {
   log(officeId, { kind: 'info', text: `📁 ELIOT ha creado el proyecto "${name}" en ${folder}` });
   return get('SELECT * FROM projects WHERE id=?', id);
 }
-function hireTemp(officeId, goalId, profileKey, name) {
+function hireTemp(officeId, goalId, profileKey, name, deptId = null) {
   const prof = TEMP_PROFILES[profileKey] || TEMP_PROFILES.asistente;
-  const dept = get("SELECT id FROM departments WHERE office_id=? AND key='apoyo'", officeId)
+  const dept = (deptId && { id: deptId }) || get("SELECT id FROM departments WHERE office_id=? AND key='apoyo'", officeId)
     || { id: insert('departments', { office_id: officeId, key: 'apoyo', name: 'Equipo temporal', color: '#64748b', description: 'Ayudantes temporales', sort: 99 }) };
   const id = insert('employees', { office_id: officeId, department_id: dept.id, is_temp: 1, goal_id: goalId,
     name: String(name || prof.role.split(' (')[0]).slice(0, 24), role: prof.role, specialty: prof.specialty,
@@ -184,6 +185,17 @@ function applyEmployeeUpdates(officeId, goalId, list, staff) {
   return done;
 }
 
+function orgChart(staff) {
+  const heads = staff.filter(s => s.is_head);
+  const lines = heads.map(h => {
+    const team = staff.filter(s => !s.is_head && s.department_id === h.department_id);
+    return `- id ${h.id}: ${h.name}, JEFE de ${h.dept}${h.paused ? ' [EN PAUSA]' : ''}. Equipo: ${team.map(m => `${m.name} (${m.role}${m.is_temp ? ', temporal' : ''})`).join(', ') || 'nadie'}`;
+  });
+  const loose = staff.filter(s => !s.is_head && !heads.some(h => h.department_id === s.department_id));
+  for (const s of loose) lines.push(`- id ${s.id}: ${s.name}, ${s.role} (${s.dept || 'sin departamento'}${s.is_temp ? ', temporal' : ''})`);
+  return lines.join('\n');
+}
+
 // ---------- 1. El jefe recibe un mensaje ----------
 export async function createGoal(officeId, { text, project_id = null, importance = 'normal', source = 'owner' }) {
   const goalId = insert('goals', { office_id: officeId, project_id, text, importance, source, status: 'planning' });
@@ -197,7 +209,7 @@ export async function planGoal(officeId, goalId) {
   const goal = get('SELECT * FROM goals WHERE id=?', goalId);
   const dir = director(officeId);
   const project = goal.project_id ? get('SELECT * FROM projects WHERE id=?', goal.project_id) : null;
-  const staff = all(`SELECT e.id, e.name, e.role, e.specialty, e.functions, e.tools, e.paused, e.is_temp, d.name AS dept FROM employees e
+  const staff = all(`SELECT e.id, e.name, e.role, e.specialty, e.functions, e.tools, e.paused, e.is_temp, e.is_head, e.department_id, d.name AS dept FROM employees e
     LEFT JOIN departments d ON d.id=e.department_id WHERE e.office_id=? AND e.is_director=0 AND e.is_temp<2`, officeId);
   const maxTasks = getSetting(officeId, 'max_tasks_per_goal', 8);
   const maxTemps = getSetting(officeId, 'max_temps', 3);
@@ -212,15 +224,15 @@ export async function planGoal(officeId, goalId) {
 ${history.split('\n').length > 1 ? `\nConversación previa sobre esto:\n${history}\n` : ''}${recent.length ? `\nÚltimas cosas que te pidió (por contexto):\n${recent.map(r => `- ${r.text.slice(0, 150)}`).join('\n')}\n` : ''}
 ${officeContext(officeId, project)}
 
-Tu equipo fijo y ayudantes activos (no te incluyas):
-${staff.map(s => `- id ${s.id}: ${s.name}, ${s.role} (${s.dept}). ${s.specialty}. Herramientas: ${parseJSON(s.tools, []).join(', ')}${s.paused ? ' [EN PAUSA]' : ''}`).join('\n')}
+Tu organización. Tú hablas con los JEFES DE DEPARTAMENTO: asígnales el trabajo de su área (empleado_id del jefe) y ellos lo reparten entre su equipo, lo revisan y te entregan un resultado unido.
+${orgChart(staff)}
 
 Puedes contratar AYUDANTES TEMPORALES (subagentes) cuando un trabajo no encaje con nadie del equipo o para hacer cosas en paralelo (máximo ${maxTemps} por mensaje). Perfiles: ${Object.entries(TEMP_PROFILES).map(([k, v]) => `"${k}" (${v.specialty})`).join(', ')}. Por ejemplo, para hacer o modificar una web contrata un "desarrollador".
 
 Decide qué hacer:
 A) Si es una pregunta, un saludo o algo que puedes contestar tú (con la información de arriba o leyendo archivos), contesta en "respuesta" y deja "tareas" vacío.
 B) Si es trabajo, crea tareas. El propietario puede pedir VARIAS cosas en un mismo mensaje ("investiga X y mientras hazme Y"): crea tareas para todas y, si no dependen unas de otras, NO pongas "depende_de" para que se hagan A LA VEZ.
-- Cada tarea: "empleado_id" de alguien del equipo, o "temporal" con el perfil del ayudante a contratar (y "nombre_temporal", un nombre de pila).
+- Cada tarea: "empleado_id" del JEFE del departamento que corresponda (lo normal), de un empleado concreto si es algo muy pequeño, o "temporal" si no encaja en ningún departamento.
 - "proyecto": el nombre EXACTO de un proyecto de la lista si la tarea es sobre él. Si hay que crear algo nuevo (una web nueva, por ejemplo), pon "nuevo_proyecto" con un nombre corto y se creará su carpeta.
 - Máximo ${maxTasks} tareas. Una sola si basta.
 - "importancia": "low" para cosas simples, "normal" para la mayoría, "critical" SOLO si un error sería caro (dinero, producción, decisiones importantes). Decide qué modelo se usa y cuánto cuesta.
@@ -256,7 +268,8 @@ Responde SOLO con JSON:
   if (updated.length) plan.respuesta = `${plan.respuesta || ''}\n\n✅ He actualizado la ficha de: ${updated.join(', ')}.`.trim();
   if (plan.respuesta && !tasks.length) {
     update('goals', goalId, { status: 'done', plan: JSON.stringify(plan), report: plan.respuesta, finished_at: now() });
-    insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text: plan.respuesta });
+    insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text: plan.respuesta + `\n\n📄 [Abrir informe completo en PDF](${pdfLink(goalId)})` });
+    makePDF(goalId).catch(() => {});
     log(officeId, { goal_id: goalId, employee_id: dir.id, kind: 'plan', text: 'ELIOT te ha respondido' });
     notify(officeId, { kind: 'reply', title: 'ELIOT te ha respondido', text: plan.respuesta, employee_id: dir.id, goal_id: goalId });
     return;
@@ -273,7 +286,7 @@ Responde SOLO con JSON:
     return;
   }
   const staffIds = new Set(staff.map(s => s.id));
-  const fallback = staff.find(s => !s.is_temp)?.id;
+  const fallback = (staff.find(s => s.is_head) || staff.find(s => !s.is_temp))?.id;
   const refToId = {}, who = [];
   let temps = 0;
   for (const t of tasks) {
@@ -286,7 +299,8 @@ Responde SOLO con JSON:
       else if (t.proyecto) proj = findProject(officeId, t.proyecto) || project;
     } catch (e) { log(officeId, { goal_id: goalId, kind: 'warning', text: 'No pude crear la carpeta del proyecto: ' + e.message }); }
     const importance = ['low', 'normal', 'critical'].includes(t.importancia) ? t.importancia : 'normal';
-    refToId[t.ref] = insert('tasks', { office_id: officeId, goal_id: goalId, project_id: proj?.id ?? null, ref: t.ref,
+    const isHead = staff.find(x => x.id === empId)?.is_head;
+    refToId[t.ref] = insert('tasks', { office_id: officeId, goal_id: goalId, project_id: proj?.id ?? null, ref: t.ref, kind: isHead ? 'dept' : 'work',
       title: String(t.titulo || 'Tarea').slice(0, 200), description: t.descripcion || t.titulo || '', expected: t.resultado_esperado || '',
       employee_id: empId, importance: goal.importance === 'critical' ? maxTier(importance, 'normal') : importance,
       needs_tools: t.necesita_herramientas !== false, requires_approval: !!t.requiere_aprobacion, status: 'pending' });
@@ -298,7 +312,7 @@ Responde SOLO con JSON:
   }
   update('goals', goalId, { status: 'running' });
   insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee',
-    text: `${plan.respuesta || plan.resumen || 'Entendido, me pongo.'}\n\n${who.join('\n')}${(plan.preguntas || []).length ? '\n\nDudas que convendría aclarar: ' + plan.preguntas.join(' / ') : ''}` });
+    text: `${plan.respuesta || plan.resumen || 'Entendido, me pongo.'}\n\n${who.join('\n')}\n\n📄 [Ver el progreso completo en PDF](${pdfLink(goalId)})${(plan.preguntas || []).length ? '\n\nDudas que convendría aclarar: ' + plan.preguntas.join(' / ') : ''}` });
   notify(officeId, { kind: 'plan', title: `ELIOT ha repartido ${tasks.length} tarea(s)`, text: who.join(' · '), employee_id: dir.id, goal_id: goalId });
   log(officeId, { goal_id: goalId, employee_id: dir.id, kind: 'plan', text: `ELIOT reparte ${tasks.length} tarea(s)${temps ? ` y contrata ${temps} ayudante(s)` : ''} (${res.reason})` });
   tick();
@@ -350,7 +364,7 @@ function scheduleOffice(officeId) {
       if (st.some(s => s === 'failed' || s === 'cancelled')) {
         update('tasks', t.id, { status: 'failed', error: 'Una tarea de la que dependía no se completó', finished_at: now() });
         log(officeId, { task_id: t.id, goal_id: t.goal_id, kind: 'error', text: `"${t.title}" no puede hacerse: falló una tarea previa` });
-        checkGoal(officeId, t.goal_id);
+        (t.parent_id ? checkParent(officeId, t.parent_id) : checkGoal(officeId, t.goal_id));
         continue;
       }
       if (!st.every(s => s === 'done')) continue;
@@ -380,7 +394,8 @@ function scheduleOffice(officeId) {
     }
     busy.add(t.employee_id);
     running++;
-    runTask(officeId, t.id).catch(e => {
+    const job = t.kind === 'dept' && !t.phase ? runDelegation(officeId, t.id) : runTask(officeId, t.id);
+    job.catch(e => {
       update('tasks', t.id, { status: 'failed', error: e.message, finished_at: now() });
       log(officeId, { task_id: t.id, kind: 'error', text: 'Error interno: ' + e.message });
     });
@@ -400,6 +415,8 @@ async function runTask(officeId, taskId) {
   setEmp(emp.id, 'working', t.title);
   log(officeId, { employee_id: emp.id, task_id: taskId, goal_id: t.goal_id, kind: 'start', text: `${emp.name} empieza: ${t.title}` });
 
+  const children = t.phase === 'consolidate' ? all(`SELECT c.title, c.result, c.status, c.error, c.review, e.name FROM tasks c LEFT JOIN employees e ON e.id=c.employee_id WHERE c.parent_id=? ORDER BY c.id`, taskId) : [];
+  if (children.length) setEmp(emp.id, 'working', 'Uniendo el trabajo del equipo');
   const deps = parseJSON(t.depends_on, []);
   const depWork = deps.length ? all(`SELECT t.title, t.result, e.name FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE t.id IN (${deps.map(() => '?').join(',')})`, ...deps) : [];
   for (const d of depWork) log(officeId, { employee_id: emp.id, task_id: taskId, kind: 'collab', text: `${emp.name} recibe el trabajo de ${d.name}: ${d.title}` });
@@ -410,6 +427,7 @@ async function runTask(officeId, taskId) {
     `# Tu tarea: ${t.title}\n${t.description}`,
     t.expected && `Resultado esperado: ${t.expected}`,
     depWork.length && `# Trabajo previo de tus compañeros (úsalo)\n${depWork.map(d => `## ${d.name} — ${d.title}\n${(d.result || '').slice(0, 8000)}`).join('\n\n')}`,
+    children.length && `# Trabajo de tu equipo\nEres el jefe de este departamento. Tu equipo ha terminado sus partes: revísalas, corrige o completa lo que haga falta y entrega a ELIOT UN resultado final completo y unido. Usa herramientas solo si de verdad necesitas comprobar algo. LO MÁS IMPORTANTE: tu respuesta final debe contener el entregable entero escrito (el texto del email, la tabla, el informe...), no una descripción de lo que has hecho.\n\n${children.map(c => `## ${c.name} — ${c.title} (${c.status})${c.review ? `\nRevisión: ${c.review}` : ''}\n${(c.result || c.error || '').slice(0, 9000)}`).join('\n\n')}`,
     t.feedback && t.result && `# Tu entrega anterior\n${t.result.slice(0, 10000)}`,
     t.feedback && `# Correcciones pedidas por el director tras el intento anterior\n${t.feedback}\n\nEntrega la versión COMPLETA corregida (todo lo pedido en la tarea, no solo la parte corregida).`,
     `Carpeta de trabajo: ${cwd}`,
@@ -430,7 +448,7 @@ async function runTask(officeId, taskId) {
   controllers.delete(taskId);
   const cur = get('SELECT status, attempts, max_attempts FROM tasks WHERE id=?', taskId);
   update('tasks', taskId, { engine: res.engine, model: res.model, cost_usd: (t.cost_usd || 0) + (res.cost_usd || 0) });
-  if (cur.status === 'cancelled' || res.aborted) { setEmp(emp.id, emp.paused ? 'paused' : 'idle'); checkGoal(officeId, t.goal_id); return; }
+  if (cur.status === 'cancelled' || res.aborted) { setEmp(emp.id, emp.paused ? 'paused' : 'idle'); t.parent_id ? checkParent(officeId, t.parent_id) : checkGoal(officeId, t.goal_id); return; }
 
   if (!res.ok) {
     if (cur.attempts < cur.max_attempts) {
@@ -442,7 +460,7 @@ async function runTask(officeId, taskId) {
       setEmp(emp.id, 'error', res.error?.slice(0, 80));
       log(officeId, { employee_id: emp.id, task_id: taskId, kind: 'error', text: `"${t.title}" ha fallado: ${res.error}` });
       notify(officeId, { kind: 'error', title: `${emp.name} no pudo terminar: ${t.title}`, text: res.error, employee_id: emp.id, goal_id: t.goal_id, task_id: taskId });
-      checkGoal(officeId, t.goal_id);
+      t.parent_id ? checkParent(officeId, t.parent_id) : checkGoal(officeId, t.goal_id);
     }
     setTimeout(tick, 1000);
     return;
@@ -468,30 +486,106 @@ async function runTask(officeId, taskId) {
 // ---------- 4. Revisión del director ----------
 async function reviewTask(officeId, taskId) {
   const t = get('SELECT * FROM tasks WHERE id=?', taskId);
-  const dir = director(officeId);
+  const parent = t.parent_id ? get('SELECT employee_id FROM tasks WHERE id=?', t.parent_id) : null;
+  const dir = (parent && get('SELECT * FROM employees WHERE id=?', parent.employee_id)) || director(officeId);
   const emp = get('SELECT name FROM employees WHERE id=?', t.employee_id);
   setEmp(dir.id, 'reviewing', `Revisando a ${emp?.name}: ${t.title}`);
   const res = await callAI(officeId, { emp: { ...dir, tools: '[]', engine_pref: 'auto' }, tier: t.importance === 'critical' ? 'normal' : 'low', needsTools: false,
     system: 'Eres el director de una oficina. Revisas entregables con criterio y sin ser quisquilloso. Responde solo JSON.',
     prompt: `Tarea encargada: ${t.title}\nInstrucciones: ${t.description}\nResultado esperado: ${t.expected || '-'}\n\nEntregable:\n"""\n${(t.result || '').slice(0, 12000)}\n"""\n\n¿Cumple lo pedido? Si le falta algo importante o tiene errores claros, recházalo explicando qué corregir.\nResponde SOLO: {"aprobado":true,"comentario":"una o dos frases"}`,
     task: t, goalId: t.goal_id });
-  setEmp(dir.id, 'idle');
+  setEmp(dir.id, parent ? 'collaborating' : 'idle', parent ? 'Supervisando a su equipo' : null);
   const verdict = res.ok ? extractJSON(res.text) : null;
+  const quiet = !!t.parent_id; // las subtareas no llenan la bandeja: avisa el jefe al entregar
   if (!verdict) {
     update('tasks', taskId, { status: 'done', review: 'Sin revisión automática (' + (res.error || 'respuesta no válida') + ')', finished_at: now() });
-    notify(officeId, { kind: 'done', title: `${emp?.name} ha terminado: ${t.title}`, text: (t.result || '').slice(0, 400), employee_id: t.employee_id, goal_id: t.goal_id, task_id: taskId });
+    if (!quiet) notify(officeId, { kind: 'done', title: `${emp?.name} ha terminado: ${t.title}`, text: (t.result || '').slice(0, 400), employee_id: t.employee_id, goal_id: t.goal_id, task_id: taskId });
     detectBlueprint(officeId, t.result, { taskId, goalId: t.goal_id, employeeId: t.employee_id });
   } else if (verdict.aprobado === false && t.attempts < t.max_attempts) {
     update('tasks', taskId, { status: 'pending', review: verdict.comentario, feedback: verdict.comentario });
-    log(officeId, { employee_id: dir.id, task_id: taskId, kind: 'review', text: `ELIOT pide correcciones a ${emp?.name}: ${verdict.comentario}` });
+    log(officeId, { employee_id: dir.id, task_id: taskId, kind: 'review', text: `${dir.name} pide correcciones a ${emp?.name}: ${verdict.comentario}` });
     return;
   } else {
     update('tasks', taskId, { status: 'done', review: (verdict.aprobado === false ? '⚠️ Aceptada con reservas: ' : '✅ ') + (verdict.comentario || ''), finished_at: now() });
-    detectBlueprint(officeId, t.result, { taskId, goalId: t.goal_id, employeeId: t.employee_id });
-    log(officeId, { employee_id: dir.id, task_id: taskId, kind: 'review', text: `ELIOT revisa "${t.title}": ${verdict.comentario || 'OK'}` });
-    notify(officeId, { kind: 'done', title: `${emp?.name} ha terminado: ${t.title}`, text: (t.result || '').slice(0, 400), employee_id: t.employee_id, goal_id: t.goal_id, task_id: taskId });
+    if (!quiet) detectBlueprint(officeId, t.result, { taskId, goalId: t.goal_id, employeeId: t.employee_id });
+    log(officeId, { employee_id: dir.id, task_id: taskId, kind: 'review', text: `${dir.name} revisa "${t.title}": ${verdict.comentario || 'OK'}` });
+    if (!quiet) notify(officeId, { kind: 'done', title: `${emp?.name} ha terminado: ${t.title}`, text: (t.result || '').slice(0, 400), employee_id: t.employee_id, goal_id: t.goal_id, task_id: taskId });
   }
-  checkGoal(officeId, t.goal_id);
+  if (t.parent_id) checkParent(officeId, t.parent_id); else checkGoal(officeId, t.goal_id);
+}
+
+// ---------- 4b. Jefes de departamento: repartir y unir ----------
+async function runDelegation(officeId, taskId) {
+  const t = get('SELECT * FROM tasks WHERE id=?', taskId);
+  const head = get('SELECT * FROM employees WHERE id=?', t.employee_id);
+  const project = t.project_id ? get('SELECT * FROM projects WHERE id=?', t.project_id) : null;
+  const goal = t.goal_id ? get('SELECT * FROM goals WHERE id=?', t.goal_id) : null;
+  const dept = get('SELECT * FROM departments WHERE id=?', head.department_id);
+  update('tasks', taskId, { status: 'running', started_at: now(), max_attempts: Math.max(3, t.max_attempts || 0) });
+  setEmp(head.id, 'thinking', 'Repartiendo: ' + t.title);
+  log(officeId, { employee_id: head.id, task_id: taskId, goal_id: t.goal_id, kind: 'start', text: `${head.name} (jefe de ${dept?.name}) recibe: ${t.title}` });
+  const team = all('SELECT * FROM employees WHERE office_id=? AND department_id=? AND is_head=0 AND is_director=0 AND is_temp<2', officeId, head.department_id);
+  const load = id => get("SELECT COUNT(*) n FROM tasks WHERE employee_id=? AND status IN ('pending','running','reviewing')", id).n;
+  const maxSub = getSetting(officeId, 'max_subtasks', 4), maxTemps = getSetting(officeId, 'max_temps_dept', 2);
+  const deps = parseJSON(t.depends_on, []);
+  const depWork = deps.length ? all(`SELECT t.title, t.result, e.name FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE t.id IN (${deps.map(() => '?').join(',')})`, ...deps) : [];
+  const prompt = `Eres ${head.name}, jefe del departamento de ${dept?.name}. ELIOT (el jefe general) te encarga:
+
+# ${t.title}
+${t.description}
+${t.expected ? 'Resultado esperado: ' + t.expected : ''}
+${goal ? 'Contexto (lo que pidió el propietario): ' + goal.text : ''}
+${depWork.length ? `\nTrabajo previo de otros departamentos que debéis usar:\n${depWork.map(d => `## ${d.name} — ${d.title}\n${(d.result || '').slice(0, 4000)}`).join('\n\n')}` : ''}
+
+Tu equipo:
+${team.map(m => `- id ${m.id}: ${m.name}, ${m.role}. ${m.specialty || ''}. Herramientas: ${parseJSON(m.tools, []).join(', ')}${m.paused ? ' [EN PAUSA]' : ''} · tareas en cola: ${load(m.id)}`).join('\n') || '- (nadie todavía)'}
+
+Reparte el trabajo entre tu equipo (lo normal es una parte para cada uno, trabajando a la vez). Si hace falta más gente de la que tienes, contrata ayudantes temporales para tu departamento ("temporal" con un perfil: ${Object.keys(TEMP_PROFILES).join(', ')}; máximo ${maxTemps}). Si es tan pequeño que lo haces tú en un paso, pon "lo_hago_yo": true.
+Reglas: máximo ${maxSub} subtareas; instrucciones claras y completas; si una parte necesita otra, usa "depende_de"; "importancia" low/normal/critical decide el modelo (usa low para lo sencillo).
+
+Responde SOLO JSON:
+{"lo_hago_yo":false,"resumen":"","subtareas":[{"ref":"s1","titulo":"","descripcion":"","empleado_id":0,"temporal":"","nombre_temporal":"","depende_de":[],"importancia":"normal","necesita_herramientas":true,"resultado_esperado":""}]}`;
+  const res = await callAI(officeId, { emp: { ...head, tools: '[]' }, tier: maxTier('normal', t.importance), needsTools: false, prompt,
+    system: systemFor(officeId, head, project), cwd: workspaceFor(officeId, project), task: t, goalId: t.goal_id, projectId: t.project_id });
+  if (get('SELECT status FROM tasks WHERE id=?', taskId).status === 'cancelled') { setEmp(head.id, 'idle'); return; }
+  const plan = res.ok ? extractJSON(res.text) : null;
+  const subs = (plan?.subtareas || []).filter(x => x && (x.titulo || x.descripcion)).slice(0, maxSub);
+  if (!plan || plan.lo_hago_yo || !subs.length) {
+    update('tasks', taskId, { status: 'pending', phase: 'solo' });
+    log(officeId, { employee_id: head.id, task_id: taskId, kind: 'plan', text: `${head.name} se encarga personalmente de "${t.title}"${res.ok ? '' : ' (no pudo repartir: ' + res.error + ')'}` });
+    setEmp(head.id, 'idle'); setTimeout(tick, 200); return;
+  }
+  const teamIds = new Set(team.map(m => m.id));
+  const refToId = {}, names = [];
+  let temps = 0;
+  for (const st of subs) {
+    let empId = teamIds.has(Number(st.empleado_id)) ? Number(st.empleado_id) : null;
+    if (!empId && st.temporal && temps < maxTemps) { empId = hireTemp(officeId, t.goal_id, st.temporal, st.nombre_temporal, head.department_id); temps++; }
+    if (!empId) empId = [...team].filter(m => !m.paused).sort((a, b) => load(a.id) - load(b.id))[0]?.id || head.id;
+    const importance = ['low', 'normal', 'critical'].includes(st.importancia) ? st.importancia : 'normal';
+    refToId[st.ref] = insert('tasks', { office_id: officeId, goal_id: t.goal_id, project_id: t.project_id, parent_id: taskId, kind: 'work', ref: st.ref,
+      title: String(st.titulo || 'Parte del trabajo').slice(0, 200), description: st.descripcion || st.titulo || '', expected: st.resultado_esperado || '',
+      employee_id: empId, importance: t.importance === 'critical' ? maxTier(importance, 'normal') : importance, needs_tools: st.necesita_herramientas !== false, status: 'pending' });
+    names.push(get('SELECT name FROM employees WHERE id=?', empId)?.name);
+  }
+  for (const st of subs) { const d = (st.depende_de || []).map(r => refToId[r]).filter(Boolean); if (d.length) update('tasks', refToId[st.ref], { depends_on: d }); }
+  update('tasks', taskId, { status: 'delegated', engine: res.engine, model: res.model, cost_usd: (t.cost_usd || 0) + (res.cost_usd || 0) });
+  setEmp(head.id, 'collaborating', 'Supervisando a ' + [...new Set(names)].join(', '));
+  log(officeId, { employee_id: head.id, task_id: taskId, goal_id: t.goal_id, kind: 'plan', text: `${head.name} reparte "${t.title}" entre ${[...new Set(names)].join(', ')}${temps ? ` (contrata ${temps} ayudante/s)` : ''}` });
+  tick();
+}
+
+// Cuando el equipo termina, el jefe une el trabajo y se lo entrega a ELIOT
+function checkParent(officeId, parentId) {
+  const p = get('SELECT * FROM tasks WHERE id=?', parentId);
+  if (!p || p.status !== 'delegated') return;
+  const kids = all('SELECT status FROM tasks WHERE parent_id=?', parentId);
+  if (kids.some(k => !['done', 'failed', 'cancelled'].includes(k.status))) return;
+  if (kids.every(k => k.status === 'cancelled')) { update('tasks', parentId, { status: 'cancelled', finished_at: now() }); return checkGoal(officeId, p.goal_id); }
+  update('tasks', parentId, { status: 'pending', phase: 'consolidate' });
+  const head = get('SELECT name FROM employees WHERE id=?', p.employee_id);
+  log(officeId, { employee_id: p.employee_id, task_id: parentId, kind: 'collab', text: `El equipo de ${head?.name} ha terminado. ${head?.name} une el trabajo para ELIOT.` });
+  setTimeout(tick, 200);
 }
 
 // ---------- Elliot Manager: detectar oficinas diseñadas ----------
@@ -517,7 +611,7 @@ function checkGoal(officeId, goalId) {
   if (!goalId) return;
   const goal = get('SELECT * FROM goals WHERE id=?', goalId);
   if (!goal || !['running'].includes(goal.status)) return;
-  const tasks = all('SELECT status FROM tasks WHERE goal_id=?', goalId);
+  const tasks = all('SELECT status FROM tasks WHERE goal_id=? AND parent_id IS NULL', goalId);
   if (!tasks.length || tasks.some(t => !['done', 'failed', 'cancelled'].includes(t.status))) return;
   update('goals', goalId, { status: 'reporting' });
   reportGoal(officeId, goalId).catch(e => log(officeId, { goal_id: goalId, kind: 'error', text: 'Error en informe: ' + e.message }));
@@ -526,8 +620,9 @@ function checkGoal(officeId, goalId) {
 async function reportGoal(officeId, goalId) {
   const goal = get('SELECT * FROM goals WHERE id=?', goalId);
   const dir = director(officeId);
-  const tasks = all(`SELECT t.*, e.name AS emp FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE t.goal_id=? ORDER BY t.id`, goalId);
-  const cost = tasks.reduce((s, t) => s + (t.cost_usd || 0), 0);
+  const tasks = all(`SELECT t.*, e.name AS emp, (SELECT GROUP_CONCAT(DISTINCT e2.name) FROM tasks c JOIN employees e2 ON e2.id=c.employee_id WHERE c.parent_id=t.id) AS team FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE t.goal_id=? AND t.parent_id IS NULL ORDER BY t.id`, goalId);
+  for (const t of tasks) if (t.team) t.emp = `${t.emp} (con ${t.team})`;
+  const cost = get('SELECT COALESCE(SUM(cost_usd),0) c FROM tasks WHERE goal_id=?', goalId).c;
   setEmp(dir.id, 'thinking', 'Preparando el informe final');
   const res = await callAI(officeId, { emp: { ...dir, tools: '[]' }, tier: goal.importance === 'critical' ? 'critical' : 'normal', needsTools: false,
     system: systemFor(officeId, dir, null),
@@ -550,8 +645,9 @@ No inventes nada que no esté en el trabajo realizado.`, goalId });
   const header = `_Coste equivalente registrado: ${cost.toFixed(3)} $ · ${tasks.length} tareas_\n\n`;
   const report = res.ok ? header + res.text : header + 'No se pudo generar el informe automático (' + res.error + '). Resultados:\n\n' + tasks.map(t => `### ${t.title} (${t.emp}, ${t.status})\n${t.result || t.error || ''}`).join('\n\n');
   const failed = tasks.some(t => t.status === 'failed');
-  update('goals', goalId, { status: failed ? 'failed' : 'done', report, finished_at: now() });
-  insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text: `📋 Informe listo: ${goal.text.slice(0, 80)}` });
+  update('goals', goalId, { status: failed ? 'failed' : 'done', report: report + `\n\n📄 [Abrir informe completo en PDF](${pdfLink(goalId)})`, finished_at: now() });
+  const pdf = await makePDF(goalId).catch(() => null);
+  insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text: `📋 Informe listo: ${goal.text.slice(0, 80)}\n\n📄 [Abrir informe completo en PDF](${pdfLink(goalId)})${pdf ? '' : ' (no encontré Chrome/Edge para crear el PDF: se abrirá la versión web, que puedes guardar como PDF)'}` });
   insert('approvals', { office_id: officeId, goal_id: goalId, employee_id: dir.id, kind: 'report', title: `Informe para revisar: ${goal.text.slice(0, 80)}`, detail: '' });
   try {
     const project = goal.project_id ? get('SELECT * FROM projects WHERE id=?', goal.project_id) : null;
@@ -607,10 +703,10 @@ export function decideApproval(officeId, approvalId, approve, note = '') {
   if (a.kind === 'task' && a.task_id) {
     if (approve) update('tasks', a.task_id, { approved: 1, status: 'pending' });
     else { update('tasks', a.task_id, { status: 'cancelled', error: 'Rechazada por el propietario' + (note ? ': ' + note : ''), finished_at: now() }); }
-    const t = get('SELECT employee_id, goal_id, title FROM tasks WHERE id=?', a.task_id);
+    const t = get('SELECT employee_id, goal_id, parent_id, title FROM tasks WHERE id=?', a.task_id);
     setEmp(t.employee_id, 'idle');
     log(officeId, { task_id: a.task_id, kind: 'approval', text: `${approve ? 'Aprobada' : 'Rechazada'}: ${t.title}` });
-    if (!approve) checkGoal(officeId, t.goal_id);
+    if (!approve) (t.parent_id ? checkParent(officeId, t.parent_id) : checkGoal(officeId, t.goal_id));
   }
   if (a.kind === 'report') {
     if (note) createGoal(officeId, { text: `Correcciones al informe "${get('SELECT text FROM goals WHERE id=?', a.goal_id)?.text}": ${note}`, project_id: get('SELECT project_id FROM goals WHERE id=?', a.goal_id)?.project_id });
@@ -625,13 +721,16 @@ export function cancelTask(officeId, taskId) {
   if (!t) return;
   update('tasks', taskId, { status: 'cancelled', error: 'Detenida por el propietario', finished_at: now() });
   controllers.get(taskId)?.abort();
+  for (const c of all("SELECT id FROM tasks WHERE parent_id=? AND status NOT IN ('done','failed','cancelled')", taskId)) cancelTask(officeId, c.id);
   setEmp(t.employee_id, 'idle');
   log(officeId, { task_id: taskId, employee_id: t.employee_id, kind: 'stop', text: `Tarea detenida: ${t.title}` });
-  checkGoal(officeId, t.goal_id);
+  (t.parent_id ? checkParent(officeId, t.parent_id) : checkGoal(officeId, t.goal_id));
 }
 
 export function retryTask(officeId, taskId) {
-  update('tasks', taskId, { status: 'pending', attempts: 0, error: null, finished_at: null });
+  const old = get('SELECT kind FROM tasks WHERE id=?', taskId);
+  if (old?.kind === 'dept') run("UPDATE tasks SET status='cancelled' WHERE parent_id=? AND status NOT IN ('done','failed','cancelled')", taskId);
+  update('tasks', taskId, { status: 'pending', attempts: 0, error: null, finished_at: null, ...(old?.kind === 'dept' ? { phase: null } : {}) });
   const t = get('SELECT goal_id FROM tasks WHERE id=?', taskId);
   if (t.goal_id) update('goals', t.goal_id, { status: 'running' });
   tick();
