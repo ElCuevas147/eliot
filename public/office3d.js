@@ -123,6 +123,9 @@ class Agent {
     // anillo de selección
     this.ring = new THREE.Mesh(new THREE.RingGeometry(0.42, 0.52, 32), new THREE.MeshBasicMaterial({ color: 0xe8c547, transparent: true, opacity: 0, side: THREE.DoubleSide, depthWrite: false }));
     this.ring.rotation.x = -Math.PI / 2; this.ring.position.y = 0.02; g.add(this.ring);
+    // disco de estado en el suelo (se entiende desde lejos)
+    this.disc = new THREE.Mesh(new THREE.CircleGeometry(0.46, 32), new THREE.MeshBasicMaterial({ color: 0x64748b, transparent: true, opacity: 0.5, depthWrite: false }));
+    this.disc.rotation.x = -Math.PI / 2; this.disc.position.y = 0.015; g.add(this.disc);
     // baliza (te necesita)
     this.beacon = new THREE.Mesh(new THREE.SphereGeometry(0.11, 12, 10), new THREE.MeshBasicMaterial({ color: 0xef4444 }));
     this.beacon.position.y = 2.25; this.beacon.visible = false; g.add(this.beacon);
@@ -204,6 +207,9 @@ class Agent {
     // baliza
     this.beacon.visible = this.emp.status === 'needs_approval';
     if (this.beacon.visible) { const p = (Math.sin(t * 6) + 1) / 2; this.beacon.scale.setScalar(0.8 + p * 0.5); this.beacon.position.y = 2.25 + p * 0.08; }
+    const stc = STATUS[this.emp.status]?.color || '#64748b';
+    if (this._stc !== stc) { this._stc = stc; this.disc.material.color.set(stc); }
+    this.disc.material.opacity = this.emp.status === 'idle' || !this.emp.status ? 0.22 : 0.45 + Math.sin(t * 3) * 0.1;
     const sel = this.world.selected === this.id, hov = this.world.hover === this.id;
     this.ring.material.opacity = sel ? 0.9 : hov ? 0.5 : 0;
   }
@@ -237,8 +243,13 @@ export class Office3D {
 
   _lights() {
     const h = new Date().getHours(), night = h < 7 || h >= 20;
-    this.scene.background = new THREE.Color(night ? 0x0b1020 : 0xcfe3f5);
-    this.scene.fog = new THREE.Fog(this.scene.background, 90, 200);
+    this.scene.background = canvasTex(16, 256, (c, w, h) => {
+      const g = c.getContext ? c : c; const gr = g.createLinearGradient(0, 0, 0, h);
+      if (night) { gr.addColorStop(0, '#0a1020'); gr.addColorStop(1, '#1d2740'); } else { gr.addColorStop(0, '#9cc3ea'); gr.addColorStop(0.6, '#d8e8f6'); gr.addColorStop(1, '#eef3f8'); }
+      g.fillStyle = gr; g.fillRect(0, 0, w, h);
+    });
+    this.scene.fog = new THREE.Fog(night ? 0x1d2740 : 0xe6eef6, 110, 230);
+    this.night = night;
     this.scene.add(new THREE.HemisphereLight(night ? 0x8090c0 : 0xffffff, night ? 0x202030 : 0xb9a58a, night ? 0.9 : 1.25));
     const sun = this.sun = new THREE.DirectionalLight(night ? 0xffd9a8 : 0xfff3e0, night ? 1.1 : 2.2);
     sun.position.set(-25, 40, 18); sun.castShadow = true;
@@ -286,8 +297,8 @@ export class Office3D {
 
     // suelo
     const floorTex = canvasTex(512, 512, (c, w, h) => {
-      c.fillStyle = '#c9b18f'; c.fillRect(0, 0, w, h);
-      for (let y = 0; y < h; y += 32) for (let x = (y / 32) % 2 ? -64 : 0; x < w; x += 128) { c.fillStyle = `hsl(33, 32%, ${58 + Math.random() * 8}%)`; c.fillRect(x + 1, y + 1, 126, 30); }
+      c.fillStyle = '#d6c1a1'; c.fillRect(0, 0, w, h);
+      for (let y = 0; y < h; y += 32) for (let x = (y / 32) % 2 ? -64 : 0; x < w; x += 128) { c.fillStyle = `hsl(34, 36%, ${66 + Math.random() * 7}%)`; c.fillRect(x + 1, y + 1, 126, 30); }
     });
     floorTex.wrapS = floorTex.wrapT = THREE.RepeatWrapping; floorTex.repeat.set(W / 8, D / 8);
     const floor = new THREE.Mesh(new THREE.PlaneGeometry(W, D), new THREE.MeshStandardMaterial({ map: floorTex, roughness: 0.85 }));
@@ -395,6 +406,12 @@ export class Office3D {
         if (Math.random() < 0.5) { const acc = cyl(0.04, 0.04, 0.1, mat('mugw', 0xffffff), dx + (side < 0 ? 0.3 : -0.3), 0.83, dz + 0.45, 8); W0.add(acc); }
       }
       const pl = plant(1); pl.position.set(cx + podW / 2 - 0.6, 0, z0 + podD - 0.6); W0.add(pl);
+      for (const lz of [z0 + 2.4, z0 + 5.2]) {
+        W0.add(box(0.015, 1.3, 0.015, mat('wire', 0x111111), cx, 4.55, lz, false));
+        const shade = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.36, 0.26, 24, 1, true), mat('lampShade', 0xf4efe4, { side: THREE.DoubleSide, emissive: 0xffe7b0, emissiveIntensity: 0.35 }));
+        shade.position.set(cx, 3.75, lz); shade.castShadow = false; W0.add(shade);
+        const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.12, 12, 8), new THREE.MeshBasicMaterial({ color: 0xfff1c9 })); bulb.position.set(cx, 3.62, lz); W0.add(bulb);
+      }
       // pasillo interior de la isla como tramo vertical
       this._podLanes = this._podLanes || []; this._podLanes.push({ x: cx, za: corridorZ[r], zb: corridorZ[r + 1] });
     });
@@ -617,7 +634,7 @@ export class Office3D {
       a.setVisualOpacity(st === 'offline' ? 0.45 : (this.focusProject && !this._onProject(a.emp) ? 0.35 : 1));
       const sp = a.spot;
       if (sp?.screen) sp.screen.material.emissiveIntensity = a.path.length ? 0 : BUSY.has(st) ? 0.9 + Math.sin(now * 8 + id) * 0.1 : st === 'idle' && a.activity === 'idle' ? 0.25 : 0;
-      if (sp?.screen) sp.screen.material.emissive.set(BUSY.has(st) || a.activity === 'idle' ? 0xffffff : 0x000000);
+      if (sp?.screen) sp.screen.material.emissive.set(st === 'reviewing' ? 0xffd27a : st === 'error' ? 0xff9a4a : st === 'collaborating' ? 0xc4b5fd : BUSY.has(st) || a.activity === 'idle' ? 0xffffff : 0x000000);
     }
     // ping-pong: la bola vuela solo si los dos jugadores están en su sitio
     const pp = this.pingpong, A = pp?.a.taken, B = pp?.b.taken;

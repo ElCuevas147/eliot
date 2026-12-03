@@ -151,15 +151,11 @@ function render() {
   const queued = S.tasks.filter(t => t.status === 'pending').length;
   const need = S.approvals.length;
   const today = S.usage.today.reduce((s, u) => s + (u.cost || 0), 0);
+  const claude = S.engines.find(e => e.id === 'claude');
+  const plan = claude?.limits?.utilization;
   $('#chips').innerHTML = `
-    <span class="chip ${working ? 'on' : ''}"><span class="dot"></span><b>${working}</b> trabajando</span>
-    <span class="chip"><b>${queued}</b> en cola</span>
-    <span class="chip ${need ? 'warn' : ''}" style="cursor:pointer" data-action="tab" data-tab="control"><span class="dot"></span><b>${need}</b> te necesitan</span>
-    <span class="chip" title="Coste equivalente de hoy (con suscripción no se cobra aparte)">Hoy <b>${money(today)}</b></span>`;
-  $('#engineChips').innerHTML = S.engines.map(e => {
-    const u = e.limits?.utilization;
-    return `<span class="chip ${e.available ? 'on' : ''}" title="${esc(e.note)}"><span class="dot"></span>${esc(e.label.split(' (')[0])}${u != null ? ` <b>${Math.round(u * 100)}%</b>` : ''}</span>`;
-  }).join('');
+    <span class="st-pill ${working ? 'live' : ''}" title="Coste equivalente de hoy: ${money(today)}${plan != null ? ` · plan de Claude al ${Math.round(plan * 100)}%` : ''}"><span class="dot"></span><span><b>${working}</b> trabajando</span>${queued ? `<span class="sep"></span><span><b>${queued}</b> en cola</span>` : ''}${plan != null ? `<span class="sep"></span><span>Plan <b>${Math.round(plan * 100)}%</b></span>` : ''}</span>
+    ${need ? `<button class="st-pill need" data-action="tab" data-tab="control"><b>${need}</b> ${need === 1 ? 'te necesita' : 'te necesitan'}</button>` : ''}`;
   $('#badgeControl').textContent = need || '';
   const stopped = !!S.settings.emergency_stop;
   $('#emergencyBanner').classList.toggle('hidden', !stopped);
@@ -173,14 +169,18 @@ function render() {
 }
 
 // Los paneles tienen partes fijas (formularios) y partes vivas (listas) para no borrar lo que escribes.
+const MORE = { costs: 'Gastos', automations: 'Automatizar', activity: 'Actividad', settings: 'Ajustes' };
 function switchTab(t) {
   tab = t;
-  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === t));
+  document.querySelectorAll('#tabs [data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === t));
+  $('#moreBtn').classList.toggle('active', !!MORE[t]);
+  $('#moreBtn').textContent = (MORE[t] || 'Más') + ' ▾';
+  $('#moreMenu').classList.add('hidden');
   renderPanel(true);
 }
 function renderPanel(full) {
   const P = $('#panel');
-  if (full || !P.dataset.tab || P.dataset.tab !== tab) { P.dataset.tab = tab; P.innerHTML = (SKELETON[tab] || (() => ''))(); }
+  if (full || !P.dataset.tab || P.dataset.tab !== tab) { P.dataset.tab = tab; P.classList.toggle('chat-mode', tab === 'director'); P.innerHTML = (SKELETON[tab] || (() => ''))(); }
   LIVE[tab]?.();
 }
 
@@ -190,35 +190,34 @@ const empName = id => S?.employees.find(e => e.id === id)?.name || '—';
 
 const SKELETON = {
   director: () => `
-    <h2>Despacho de ELIOT</h2>
-    <p class="muted small">ELIOT es tu jefe de oficina: háblale como a una persona. Puedes pedirle varias cosas a la vez («investiga X y mientras hazme una web de Y»): lo reparte entre su equipo y ayudantes temporales, que trabajan en paralelo, y te entrega los resultados.</p>
-    ${S.projects.length ? '' : '<div class="card alert small">Todavía no hay proyectos en tu oficina, así que ELIOT no ve tus carpetas. <button class="btn sm gold" data-action="import-folders">📂 Importar mis carpetas</button></div>'}
-    <div class="card compose">
-      <textarea id="goalText" placeholder="Escribe a ELIOT… Ej.: ¿Qué hay en el proyecto de la web de Raúl?  ·  Revisa el SEO de la home y propón mejoras"></textarea>
-      <div class="row" style="margin-top:8px">
-        <select id="goalProject" class="grow">${projectOptions('', 'Toda la oficina')}</select>
-        <select id="goalImportance" title="Importante = usa el mejor modelo (Opus)"><option value="normal">Normal</option><option value="critical">Importante ⭐</option></select>
-        <button class="btn gold" data-action="send-goal">Encargar</button>
+    ${S.projects.length ? '' : '<div class="notice">ELIOT todavía no ve tus carpetas. <button class="btn sm primary" data-action="import-folders">Importar mis carpetas</button></div>'}
+    <div class="feed" id="goalList"></div>
+    <div class="composer">
+      <textarea id="goalText" placeholder="Escribe a ELIOT. Puedes pedirle varias cosas a la vez."></textarea>
+      <div class="row">
+        <select id="goalProject" class="grow" title="Proyecto">${projectOptions('', 'Toda la oficina')}</select>
+        <select id="goalImportance" title="Importante usa el mejor modelo (Opus) y gasta más"><option value="normal">Normal</option><option value="critical">Importante</option></select>
+        <button class="btn primary" data-action="send-goal">Enviar</button>
       </div>
-    </div>
-    <h2>Encargos</h2><div id="goalList"></div>`,
+    </div>`,
+  team: () => `<div id="orgChart"></div>`,
   control: () => `
     <div id="approvalList"></div>
-    <div class="row between"><h2>Bandeja de esta oficina</h2><button class="btn sm ghost" data-action="notif-read-all-office">Marcar leídos</button></div>
+    <div class="row between"><h2>Avisos</h2><button class="btn sm ghost" data-action="notif-read-all-office">Marcar leídos</button></div>
     <div class="card" id="inboxList" style="max-height:380px;overflow:auto;padding:4px"></div>
     <h2>Tareas</h2>
     <div class="row between" style="margin-bottom:8px">
       <div class="pill-row" id="taskFilter">
         <button data-f="active" class="on">Activas</button><button data-f="done">Terminadas</button><button data-f="failed">Con problemas</button><button data-f="all">Todas</button>
       </div>
-      <button class="btn sm" data-action="new-task">＋ Tarea directa</button>
+      <button class="btn sm" data-action="new-task">Tarea directa</button>
     </div>
     <div class="card" id="taskList"></div>`,
-  activity: () => `<h2>Actividad en directo</h2><div class="log" id="activityLog"></div>`,
+  activity: () => `<h2>Actividad</h2><div class="log" id="activityLog"></div>`,
   costs: () => `<div id="costView"></div>`,
-  projects: () => `<div class="row between"><h2>Proyectos</h2><div class="row"><button class="btn sm" data-action="import-folders">📂 Importar carpetas</button><button class="btn sm gold" data-action="new-project">＋ Nuevo proyecto</button></div></div>
+  projects: () => `<div class="row between"><h2>Proyectos</h2><div class="row"><button class="btn sm" data-action="import-folders">Importar carpetas</button><button class="btn sm primary" data-action="new-project">Nuevo proyecto</button></div></div>
     <p class="muted small">Cada proyecto puede apuntar a una carpeta real de este ordenador. Los empleados trabajan dentro de ella y dejan sus entregables en <code>ELIOT-entregables/</code>.</p><div id="projectList"></div>`,
-  automations: () => `<div class="row between"><h2>Automatizaciones</h2><button class="btn sm gold" data-action="new-automation">＋ Nueva</button></div>
+  automations: () => `<div class="row between"><h2>Automatizaciones</h2><button class="btn sm primary" data-action="new-automation">Nueva automatización</button></div>
     <p class="muted small">Trabajo programado (informes, revisiones, recordatorios). <b>Solo se ejecutan mientras ELIOT está abierto</b> en este ordenador; si estaba apagado, se hacen al volver a abrirlo.</p><div id="autoList"></div>`,
   settings: () => settingsSkeleton(),
 };
@@ -226,23 +225,53 @@ const SKELETON = {
 const LIVE = {
   director() {
     const L = $('#goalList'); if (!L) return;
-    if (!S.goals.length) { L.innerHTML = `<div class="empty">Aún no hay encargos. Escribe arriba lo que quieres conseguir.</div>`; return; }
-    L.innerHTML = S.goals.map(g => {
-      const ts = S.tasks.filter(t => t.goal_id === g.id);
+    if (!S.goals.length) {
+      L.innerHTML = `<div class="hello"><b>Hola, soy ELIOT</b>Cuéntame qué necesitas. Si es una pregunta te contesto yo; si es trabajo, lo reparto entre los departamentos y te aviso cuando esté.
+        <div class="pill-row">${['¿Qué proyectos tenemos?', 'Investiga a mi competencia', 'Prepara un email de venta'].map(x => `<button data-action="suggest" data-text="${esc(x)}">${esc(x)}</button>`).join('')}</div></div>`;
+      return;
+    }
+    const nearBottom = L.scrollHeight - L.scrollTop - L.clientHeight < 80;
+    const prev = L.dataset.sig, sig = S.goals.map(g => g.id + g.status + (g.last_reply || '').length).join('|');
+    if (prev === sig) return;
+    L.dataset.sig = sig;
+    L.innerHTML = [...S.goals].reverse().map(g => {
+      const ts = S.tasks.filter(t => t.goal_id === g.id && !t.parent_id);
       const done = ts.filter(t => ['done', 'failed', 'cancelled'].includes(t.status)).length;
       const proj = S.projects.find(p => p.id === g.project_id);
-      return `<div class="card ${g.status === 'needs_info' ? 'alert' : ''}">
-        <div class="row between"><span class="badge s-${g.status}">${GOAL_ST[g.status] || g.status}</span><span class="faint small">${when(g.created_at)}${g.source === 'automation' ? ' · ⏰' : ''}</span></div>
-        <div style="margin:6px 0"><b>Tú:</b> ${esc(g.text)}</div>
-        ${g.last_reply ? `<div class="msg" style="max-width:100%;margin:6px 0"><div class="who">ELIOT</div><div class="md">${md(g.last_reply.length > 900 ? g.last_reply.slice(0, 900) + '…' : g.last_reply)}</div></div>` : g.status === 'planning' ? '<div class="typing small">ELIOT está pensando…</div>' : ''}
-        <div class="small muted">${proj ? '📁 ' + esc(proj.name) + ' · ' : ''}${g.importance === 'critical' ? '⭐ Importante · ' : ''}${ts.length ? `${done}/${ts.length} tareas` : ''}</div>
-        ${ts.length ? `<div class="progress"><i style="width:${Math.round(done / ts.length * 100)}%"></i></div>` : ''}
-        ${g.status === 'needs_info' ? `<div class="row" style="margin-top:8px"><input type="text" class="grow" id="ans${g.id}" placeholder="Responde a ELIOT…"><button class="btn gold sm" data-action="answer-goal" data-id="${g.id}">Responder</button></div>` : ''}
-        <div class="row" style="margin-top:8px">${ts.length || g.report !== g.last_reply ? `<button class="btn sm" data-action="view-goal" data-id="${g.id}">${ts.length && g.report ? '📋 Ver informe' : 'Ver detalle'}</button>` : ''}
-        <a class="btn sm" href="/informe/${g.id}.pdf" target="_blank" rel="noopener">📄 PDF</a>
-        ${['planning', 'running', 'needs_info'].includes(g.status) ? `<button class="btn sm ghost" data-action="cancel-goal" data-id="${g.id}">Cancelar</button>` : ''}</div>
+      const reply = g.last_reply ? md(g.last_reply.length > 1200 ? g.last_reply.slice(0, 1200) + '…' : g.last_reply) : g.status === 'planning' ? '<span class="typing">Pensando…</span>' : '';
+      return `<div class="bubble me"><div class="who">${when(g.created_at)}${proj ? ` · ${esc(proj.name)}` : ''}${g.importance === 'critical' ? ' · importante' : ''}${g.source === 'automation' ? ' · automático' : ''}</div>${esc(g.text)}</div>
+      <div class="bubble eliot ${g.status === 'needs_info' ? 'ask' : ''}">
+        <div class="who">ELIOT <span class="badge s-${g.status}">${GOAL_ST[g.status] || g.status}</span>${ts.length ? `<span>${done} de ${ts.length} tareas</span>` : ''}</div>
+        <div class="md">${reply}</div>
+        ${ts.length && g.status === 'running' ? `<div class="progress"><i style="width:${Math.round(done / ts.length * 100)}%"></i></div>` : ''}
+        ${g.status === 'needs_info' ? `<div class="row" style="margin-top:8px"><input type="text" class="grow" id="ans${g.id}" placeholder="Responde a ELIOT"><button class="btn primary sm" data-action="answer-goal" data-id="${g.id}">Responder</button></div>` : ''}
+        <div class="acts">
+          ${ts.length ? `<button class="btn sm" data-action="view-goal" data-id="${g.id}">${g.report && ['done', 'failed'].includes(g.status) ? 'Ver informe' : 'Ver detalle'}</button>` : ''}
+          <a class="btn sm" href="/informe/${g.id}.pdf" target="_blank" rel="noopener">PDF</a>
+          ${['planning', 'running', 'needs_info'].includes(g.status) ? `<button class="btn sm ghost" data-action="cancel-goal" data-id="${g.id}">Cancelar</button>` : ''}
+        </div>
       </div>`;
     }).join('');
+    if (nearBottom || !prev) L.scrollTop = L.scrollHeight;
+  },
+  team() {
+    const O = $('#orgChart'); if (!O) return;
+    const emps = S.employees.filter(e => e.is_temp !== 2);
+    const dir = emps.find(e => e.is_director);
+    const stc = e => (STATUS[e.status] || STATUS.idle).color;
+    const busy = e => e.status_detail && !['idle', 'offline'].includes(e.status) ? esc(e.status_detail) : (STATUS[e.status] || STATUS.idle).label;
+    const face = e => `<div class="face" style="background:${esc(e.color || '#64748b')};--st:${stc(e)}">${esc((e.name || '?')[0])}</div>`;
+    const person = (e, sub) => `<div class="person ${sub ? 'sub' : ''}" data-action="open-emp" data-id="${e.id}">${face(e)}<div><div class="nm">${esc(e.name)}${e.is_head ? '<span class="tag">jefe</span>' : ''}${e.is_temp ? '<span class="tag">temporal</span>' : ''}</div><div class="rl">${esc(e.role || '')}</div></div><div class="sd" title="${busy(e)}">${busy(e)}</div></div>`;
+    O.innerHTML = `${dir ? `<div class="org-top" data-action="open-emp" data-id="${dir.id}">${face(dir)}<div class="grow"><div class="nm"><b>${esc(dir.name)}</b></div><div class="small muted">Jefe de la oficina · es con quien hablas</div></div><div class="small muted">${busy(dir)}</div></div>` : ''}
+      ${S.departments.filter(d => d.key !== 'direccion').map(d => {
+        const members = emps.filter(e => e.department_id === d.id && !e.is_director);
+        if (!members.length && d.key === 'apoyo') return '';
+        const head = members.find(e => e.is_head), rest = members.filter(e => e !== head);
+        const active = members.filter(e => ['working', 'thinking', 'collaborating', 'reviewing'].includes(e.status)).length;
+        return `<div class="dept"><div class="dept-h"><i style="background:${esc(d.color || '#64748b')}"></i>${esc(d.name)}<span>${active ? `${active} trabajando` : `${members.length} personas`}</span></div>
+          ${head ? person(head) : ''}${rest.map(e => person(e, !!head)).join('')}${!members.length ? '<div class="person faint small">Sin personas todavía</div>' : ''}</div>`;
+      }).join('')}
+      <div class="row"><button class="btn sm" data-action="new-employee">Contratar empleado</button><button class="btn sm" data-action="ensure-teams">Completar equipos</button></div>`;
   },
   control() {
     const A = $('#approvalList'); if (!A) return;
@@ -644,6 +673,9 @@ function openTarget(t) {
 }
 
 const ACTIONS = {
+  'toggle-more': () => $('#moreMenu').classList.toggle('hidden'),
+  'suggest': el => { $('#goalText').value = el.dataset.text; $('#goalText').focus(); },
+  'open-emp': el => { const id = Number(el.dataset.id); const e = S.employees.find(x => x.id === id); office.focusOn?.(id); openDrawer(id); },
   'notif-read-all-office': async () => { await post('notifications', { all: true, office_id: officeId }); loadNotifs(); },
   'toggle-notifs': () => { const p = $('#notifPanel'); p.classList.toggle('hidden'); if (!p.classList.contains('hidden')) { renderNotifPanel(); loadNotifs(); } },
   'notif-filter': el => { notifFilter = el.dataset.f; renderNotifPanel(); },
@@ -681,7 +713,7 @@ const ACTIONS = {
   'send-goal': async () => {
     const text = val('goalText'); if (!text) return toast('Escribe qué quieres conseguir', true);
     await post('goals', { text, project_id: Number(val('goalProject')) || null, importance: val('goalImportance') });
-    $('#goalText').value = ''; refresh();
+    $('#goalText').value = ''; const L = $('#goalList'); if (L) L.dataset.sig = ''; await refresh(); if (L) L.scrollTop = L.scrollHeight;
   },
   'answer-goal': async el => { const t = val('ans' + el.dataset.id); if (!t) return; await post(`goals/${el.dataset.id}/answer`, { text: t }); refresh(); },
   'cancel-goal': async el => { if (confirm('¿Cancelar este encargo y detener sus tareas?')) { await post(`goals/${el.dataset.id}/cancel`); refresh(); } },
@@ -802,6 +834,7 @@ document.addEventListener('click', async ev => {
   if (f) { document.querySelectorAll('#taskFilter button').forEach(b => b.classList.toggle('on', b === f)); return LIVE.control(); }
   const a = ev.target.closest('[data-action]');
   if (!ev.target.closest('#notifPanel') && a?.dataset.action !== 'toggle-notifs') $('#notifPanel').classList.add('hidden');
+  if (!ev.target.closest('.more')) $('#moreMenu').classList.add('hidden');
   if (!a) { if (ev.target.id === 'modal') closeModal(); return; }
   ev.preventDefault();
   try { await ACTIONS[a.dataset.action]?.(a); } catch (e) { toast(esc(e.message), true); }

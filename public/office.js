@@ -64,7 +64,7 @@ export class Office {
     const totalW = meeting.x + meeting.w;
     const colW = (totalW - GAP * (COLS - 1)) / COLS;
     depts.forEach((d, i) => {
-      const emps = byDept(d);
+      const emps = byDept(d).sort((a, b) => (b.is_head || 0) - (a.is_head || 0));
       const perRow = Math.max(1, Math.floor((colW - PAD * 2) / CELL_W));
       const rows = Math.max(1, Math.ceil(Math.max(emps.length, 1) / perRow));
       const h = WALL + rows * CELL_H + 60;
@@ -93,8 +93,8 @@ export class Office {
   fit() {
     const { w, h } = this.layout, cw = this.c.clientWidth, ch = this.c.clientHeight;
     if (!cw || !ch) return;
-    this.cam.z = Math.min(cw / (w + 80), ch / (h + 80), 1.3);
-    this.cam.x = (cw - w * this.cam.z) / 2; this.cam.y = Math.max(20, (ch - h * this.cam.z) / 2);
+    this.cam.z = Math.min(cw / (w + 80), (ch - 70) / (h + 60), 1.3);
+    this.cam.x = (cw - w * this.cam.z) / 2; this.cam.y = Math.max(66, (ch - h * this.cam.z) / 2 + 30);
   }
   zoom(f, cx = this.c.clientWidth / 2, cy = this.c.clientHeight / 2) {
     const z = Math.min(2.5, Math.max(0.25, this.cam.z * f));
@@ -232,6 +232,9 @@ export class Office {
       const p = (Math.sin(this.t * 5) + 1) / 2;
       ctx.fillStyle = `rgba(239,68,68,${0.12 + p * 0.18})`; ctx.beginPath(); ctx.ellipse(x, y + 10, 70, 30, 0, 0, 7); ctx.fill();
     }
+    // disco de estado en el suelo
+    const stc = (STATUS[st] || STATUS.idle).color;
+    ctx.fillStyle = stc; ctx.globalAlpha = (dim ? 0.15 : st === 'idle' ? 0.18 : 0.38); ctx.beginPath(); ctx.ellipse(x, y + 22, 58, 18, 0, 0, 7); ctx.fill(); ctx.globalAlpha = dim ? 0.4 : 1;
     draw(ctx, 'chair', x - 22, y - 62, 44);
     // personaje (cápsula)
     const col = e.color || '#64748b';
@@ -241,6 +244,7 @@ export class Office {
     ctx.fillStyle = 'rgba(255,255,255,.25)'; roundRect(ctx, x - bw / 2 + 6, by + 6, 8, 20, 4); ctx.fill();
     draw(ctx, 'sunglasses', x - 19, by + 14, 38);
     if (busy || s.director) draw(ctx, 'headset_small', x - 25, by - 4, 50);
+    if (e.is_head && !e.is_director) { star(ctx, x + 16, by - 4, 7, '#facc15'); }
     if (e.is_director) { ctx.fillStyle = '#fbbf24'; ctx.beginPath(); ctx.moveTo(x - 12, by - 2); ctx.lineTo(x - 8, by - 14); ctx.lineTo(x, by - 6); ctx.lineTo(x + 8, by - 14); ctx.lineTo(x + 12, by - 2); ctx.closePath(); ctx.fill(); }
     // escritorio delante
     draw(ctx, 'desk', x - DESK_W / 2, y - 12, DESK_W);
@@ -257,7 +261,7 @@ export class Office {
     ctx.fillStyle = lab.color; ctx.beginPath(); ctx.arc(x - nameW / 2 + 9, y + 39, 3.5, 0, 7); ctx.fill();
     ctx.fillStyle = '#f3f4f6'; ctx.fillText(e.name, x + 4, y + 39.5);
     ctx.font = '10px ui-monospace, monospace'; ctx.fillStyle = e.is_temp ? '#fbbf24' : '#9ca3af';
-    ctx.fillText(clip(e.role || '', 26), x, y + 56);
+    ctx.fillText(clip((e.is_head ? '★ ' : '') + (e.role || ''), 28), x, y + 56);
     // destello al recibir actividad
     const f = this.flash.get(e.id);
     if (f && performance.now() - f < 900) { const a = 1 - (performance.now() - f) / 900; ctx.strokeStyle = `rgba(232,197,71,${a})`; ctx.lineWidth = 3; roundRect(ctx, x - 66, y - 96, 132, 160, 14); ctx.stroke(); }
@@ -316,6 +320,11 @@ export class Office {
   }
 }
 
+function star(ctx, cx, cy, r, color) {
+  ctx.save(); ctx.fillStyle = color; ctx.strokeStyle = '#7a5a00'; ctx.lineWidth = 1.5; ctx.beginPath();
+  for (let i = 0; i < 10; i++) { const a = -Math.PI / 2 + i * Math.PI / 5, rr = i % 2 ? r * 0.45 : r; ctx.lineTo(cx + Math.cos(a) * rr, cy + Math.sin(a) * rr); }
+  ctx.closePath(); ctx.fill(); ctx.stroke(); ctx.restore();
+}
 function draw(ctx, name, x, y, w) {
   const i = img[name]; if (!i || !i.naturalWidth) return;
   ctx.drawImage(i, x, y, w, w * i.naturalHeight / i.naturalWidth);

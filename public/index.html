@@ -4,44 +4,61 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ELIOT · Oficina virtual</title>
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='6' fill='%23e8c547'/><text x='16' y='23' font-size='18' font-family='monospace' font-weight='bold' text-anchor='middle' fill='%230b0d12'>E</text></svg>">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='9' fill='%23B98A1E'/><text x='16' y='22.5' font-size='17' font-family='Arial' font-weight='800' text-anchor='middle' fill='white'>E</text></svg>">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Silkscreen:wght@400;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&family=Instrument+Sans:wght@400;500;600;700&family=Silkscreen&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
 <header id="top">
-  <div class="brand"><span class="logo">ELIOT</span><span id="officeName" class="office-name hidden"></span></div>
-  <select id="officeSelect" class="office-select" title="Cambiar de oficina"></select>
-  <select id="projectFocus" title="Ver la oficina por proyecto"><option value="">Todos los proyectos</option></select>
-  <div class="chips" id="chips"></div>
+  <div class="brand">
+    <span class="logo">ELIOT</span>
+    <select id="officeSelect" class="office-select" title="Cambiar de oficina" aria-label="Oficina"></select>
+    <span id="officeName" class="hidden"></span>
+  </div>
+  <div class="status" id="chips"></div>
   <div class="spacer"></div>
-  <div class="engines" id="engineChips"></div>
-  <button class="btn bell" data-action="toggle-notifs" title="Avisos de todas tus oficinas">🔔<b id="bellCount"></b></button>
-  <button class="btn gold" data-action="new-goal">＋ Encargar a ELIOT</button>
-  <button class="btn danger" id="stopAll" data-action="emergency">⛔ Parar todo</button>
+  <div id="engineChips" class="hidden"></div>
+  <button class="icon-btn bell" data-action="toggle-notifs" title="Avisos de todas tus oficinas" aria-label="Avisos">
+    <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true"><path fill="currentColor" d="M12 22a2.5 2.5 0 0 0 2.45-2h-4.9A2.5 2.5 0 0 0 12 22Zm7-6V11a7 7 0 0 0-5.5-6.84V3.5a1.5 1.5 0 0 0-3 0v.66A7 7 0 0 0 5 11v5l-1.7 1.7A1 1 0 0 0 4 19.4h16a1 1 0 0 0 .7-1.7Z"/></svg>
+    <b id="bellCount"></b>
+  </button>
+  <button class="btn primary" data-action="new-goal">Encargar a ELIOT</button>
+  <button class="icon-btn stop" id="stopAll" data-action="emergency" title="Parar toda la oficina" aria-label="Parar toda la oficina">
+    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2.5" fill="currentColor"/></svg>
+  </button>
 </header>
 <main>
   <section id="stage">
     <canvas id="office"></canvas>
+    <div class="stage-bar">
+      <select id="projectFocus" title="Resaltar quién trabaja en un proyecto" aria-label="Proyecto"><option value="">Todos los proyectos</option></select>
+      <div class="legend" id="legend"></div>
+    </div>
     <div class="zoom">
-      <button data-action="zoom-in" title="Acercar">＋</button>
-      <button data-action="zoom-out" title="Alejar">－</button>
-      <button data-action="zoom-fit" title="Ver toda la oficina">⤢</button>
+      <button data-action="zoom-in" title="Acercar" aria-label="Acercar">＋</button>
+      <button data-action="zoom-out" title="Alejar" aria-label="Alejar">－</button>
+      <button data-action="zoom-fit" title="Ver toda la oficina" aria-label="Ver toda la oficina">⤢</button>
       <button data-action="toggle-view" class="view-toggle" id="viewToggle" title="Cambiar entre oficina 3D y pixel-art">2D</button>
     </div>
-    <div class="legend" id="legend"></div>
-    <div id="emergencyBanner" class="banner hidden">⛔ Oficina detenida. Nadie trabaja hasta que la reanudes. <button class="btn" data-action="resume">▶ Reanudar</button></div>
+    <div id="emergencyBanner" class="banner hidden"><b>Oficina detenida.</b> Nadie trabaja hasta que la reanudes. <button class="btn primary sm" data-action="resume">Reanudar</button></div>
   </section>
   <aside id="side">
     <nav class="tabs" id="tabs">
-      <button data-tab="director" class="active">👔 ELIOT</button>
-      <button data-tab="control">📋 Control <b id="badgeControl"></b></button>
-      <button data-tab="activity">📜 Actividad</button>
-      <button data-tab="costs">💶 Gastos</button>
-      <button data-tab="projects">📁 Proyectos</button>
-      <button data-tab="automations">⏰ Automatizar</button>
-      <button data-tab="settings">⚙️ Ajustes</button>
+      <button data-tab="director" class="active">ELIOT</button>
+      <button data-tab="control">Trabajo <b id="badgeControl"></b></button>
+      <button data-tab="team">Equipo</button>
+      <button data-tab="projects">Proyectos</button>
+      <div class="more">
+        <button data-action="toggle-more" id="moreBtn">Más ▾</button>
+        <div class="more-menu hidden" id="moreMenu">
+          <button data-tab="costs">Gastos</button>
+          <button data-tab="automations">Automatizar</button>
+          <button data-tab="activity">Actividad</button>
+          <button data-tab="settings">Ajustes</button>
+        </div>
+      </div>
     </nav>
     <div id="panel" class="panel"></div>
   </aside>
