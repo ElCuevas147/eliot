@@ -114,9 +114,9 @@ function listDir(dir, n = 40) {
       .slice(0, n).map(d => d.name + (d.isDirectory() ? '/' : '')).join(', ');
   } catch (e) { return '(no se puede leer: ' + e.code + ')'; }
 }
+export const DEFAULT_ROOTS = () => ['Desktop', 'Escritorio', 'Documents', 'Documentos', 'Downloads', 'Descargas'].map(n => path.join(os.homedir(), n)).filter(d => fs.existsSync(d));
 export function roots(officeId) {
-  const def = ['Desktop', 'Escritorio', 'Documents', 'Documentos'].map(n => path.join(os.homedir(), n)).filter(d => fs.existsSync(d));
-  return getSetting(officeId, 'roots', def).filter(d => fs.existsSync(d));
+  return [...new Set([...DEFAULT_ROOTS(), ...getSetting(officeId, 'roots', [])])].filter(d => fs.existsSync(d));
 }
 function officeContext(officeId, project) {
   const projects = all('SELECT * FROM projects WHERE office_id=? ORDER BY id', officeId);

@@ -63,6 +63,7 @@ function snapshot(officeId) {
     integrations: INTEGRATIONS,
     defaults: { routing: DEFAULT_ROUTING },
     dataDir: DATA_DIR,
+    roots: work.roots(officeId), defaultRoots: work.DEFAULT_ROOTS(),
   };
 }
 

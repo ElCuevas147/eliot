@@ -391,6 +391,11 @@ function settingsSkeleton() {
     <div class="row"><div class="field grow"><label>Tiempo máximo por tarea (min)</label><input type="number" id="set_timeout" min="2" max="180" value="${st.task_timeout_min || 20}"></div>
     <div class="field grow"><label>Máx. tareas por encargo</label><input type="number" id="set_maxtasks" min="1" max="20" value="${st.max_tasks_per_goal || 8}"></div></div>
     <div class="field"><label>Límite de coste equivalente al día ($, 0 = sin límite)</label><input type="number" id="set_budget" min="0" step="0.5" value="${st.daily_budget_usd || 0}"><small>Al alcanzarlo, las tareas esperan. Útil para no agotar el plan.</small></div>
+    <h2>Carpetas que ELIOT puede ver</h2>
+    <p class="muted small">ELIOT y los jefes pueden leer estas carpetas además de las de tus proyectos (y los jefes de departamento tienen control total del ordenador).</p>
+    <div class="card" id="rootList" style="padding:6px 12px"></div>
+    <div class="row"><input type="text" id="rootNew" class="grow" placeholder="Ruta de otra carpeta"><button class="btn sm" data-action="pick-folder" data-target="rootNew">Elegir…</button><button class="btn sm primary" data-action="add-root">Añadir</button><button class="btn sm" data-action="add-home">Todo mi usuario</button></div>
+    <div id="folderPicker"></div>
     <h2>Instrucciones generales</h2>
     <div class="field"><textarea id="set_global" rows="8">${esc(st.global_instructions || '')}</textarea><small>Se aplican a todos los empleados. Los cambios quedan registrados.</small></div>
     <div class="field"><label>Nombre de la oficina</label><input type="text" id="set_name" value="${esc(S.office.name)}"></div>
@@ -617,6 +622,12 @@ async function importFolders(dir) {
     <div class="row" style="margin-top:12px"><div class="grow"></div><button class="btn gold" data-action="import-do">Importar seleccionadas</button></div>`, true);
 }
 
+function renderRoots() {
+  const L = $('#rootList'); if (!L) return;
+  const custom = S.settings.roots || [];
+  L.innerHTML = S.roots.map(r => `<div class="row between" style="padding:5px 0;border-bottom:1px solid var(--line)"><span class="small">📁 ${esc(r)}</span>${custom.includes(r) ? `<button class="btn sm ghost" data-action="del-root" data-path="${esc(r)}">Quitar</button>` : '<span class="faint small">siempre</span>'}</div>`).join('') || '<div class="empty">Ninguna</div>';
+}
+async function saveRoots(list) { await patch('settings', { roots: [...new Set(list)] }); await refresh(); renderRoots(); }
 async function renderBlueprints() {
   const L = $('#bpList'); if (!L) return;
   const list = await api('blueprints');
@@ -673,6 +684,9 @@ function openTarget(t) {
 }
 
 const ACTIONS = {
+  'add-root': () => { const v = val('rootNew'); if (!v) return toast('Escribe o elige una carpeta', true); saveRoots([...(S.settings.roots || []), v]); $('#rootNew').value = ''; },
+  'add-home': async () => { const b = await api('bootstrap'); if (confirm(`ELIOT podrá leer toda tu carpeta de usuario (${b.home}). ¿Seguir?`)) saveRoots([...(S.settings.roots || []), b.home]); },
+  'del-root': el => saveRoots((S.settings.roots || []).filter(r => r !== el.dataset.path)),
   'toggle-more': () => $('#moreMenu').classList.toggle('hidden'),
   'suggest': el => { $('#goalText').value = el.dataset.text; $('#goalText').focus(); },
   'open-emp': el => { const id = Number(el.dataset.id); const e = S.employees.find(x => x.id === id); office.focusOn?.(id); openDrawer(id); },
@@ -851,6 +865,6 @@ $('#projectFocus').addEventListener('change', e => { office.focusProject = Numbe
 
 // selector de oficinas en ajustes
 const _settings = LIVE.settings;
-LIVE.settings = () => { _settings(); renderBlueprints(); const inp = $('#importOffice'); if (inp && !inp.dataset.bound) { inp.dataset.bound = 1; inp.onchange = ev => importOfficeFile(ev.target.files[0]); } const sel = $('#officeSwitch'); if (sel && !sel.options.length) api('bootstrap').then(b => { sel.innerHTML = b.offices.map(o => `<option value="${o.id}" ${o.id === officeId ? 'selected' : ''}>${esc(o.name)}</option>`).join(''); }); };
+LIVE.settings = () => { _settings(); renderRoots(); renderBlueprints(); const inp = $('#importOffice'); if (inp && !inp.dataset.bound) { inp.dataset.bound = 1; inp.onchange = ev => importOfficeFile(ev.target.files[0]); } const sel = $('#officeSwitch'); if (sel && !sel.options.length) api('bootstrap').then(b => { sel.innerHTML = b.offices.map(o => `<option value="${o.id}" ${o.id === officeId ? 'selected' : ''}>${esc(o.name)}</option>`).join(''); }); };
 
 boot();
