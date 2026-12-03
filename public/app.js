@@ -151,13 +151,13 @@ function renderPanel(full) {
 }
 
 const projectOptions = (sel = '', none = 'Sin proyecto concreto') => `<option value="">${none}</option>` + (S?.projects || []).map(p => `<option value="${p.id}" ${String(sel) === String(p.id) ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
-const empOptions = (sel = '', withDirector = true) => (S?.employees || []).filter(e => withDirector || !e.is_director).map(e => `<option value="${e.id}" ${String(sel) === String(e.id) ? 'selected' : ''}>${esc(e.name)} · ${esc(e.role || '')}</option>`).join('');
+const empOptions = (sel = '', withDirector = true) => (S?.employees || []).filter(e => e.is_temp !== 2 && (withDirector || !e.is_director)).map(e => `<option value="${e.id}" ${String(sel) === String(e.id) ? 'selected' : ''}>${esc(e.name)} · ${esc(e.role || '')}</option>`).join('');
 const empName = id => S?.employees.find(e => e.id === id)?.name || '—';
 
 const SKELETON = {
   director: () => `
     <h2>Despacho de ELIOT</h2>
-    <p class="muted small">Pregúntale lo que quieras o encárgale un trabajo. Si es una pregunta te contesta él; si es trabajo, lo reparte entre el equipo eligiendo la IA más barata que sirva, revisa el resultado y te presenta un informe.</p>
+    <p class="muted small">ELIOT es tu jefe de oficina: háblale como a una persona. Puedes pedirle varias cosas a la vez («investiga X y mientras hazme una web de Y»): lo reparte entre su equipo y ayudantes temporales, que trabajan en paralelo, y te entrega los resultados.</p>
     ${S.projects.length ? '' : '<div class="card alert small">Todavía no hay proyectos en tu oficina, así que ELIOT no ve tus carpetas. <button class="btn sm gold" data-action="import-folders">📂 Importar mis carpetas</button></div>'}
     <div class="card compose">
       <textarea id="goalText" placeholder="Escribe a ELIOT… Ej.: ¿Qué hay en el proyecto de la web de Raúl?  ·  Revisa el SEO de la home y propón mejoras"></textarea>
@@ -325,7 +325,8 @@ function settingsSkeleton() {
     <div class="field"><label>Nombre de la oficina</label><input type="text" id="set_name" value="${esc(S.office.name)}"></div>
     <button class="btn gold" data-action="save-settings">Guardar ajustes</button>
     <h2>Equipo</h2>
-    <div class="row"><button class="btn sm gold" data-action="new-employee">＋ Contratar empleado</button><button class="btn sm" data-action="new-department">＋ Nuevo departamento</button></div>
+    <div class="row"><button class="btn sm gold" data-action="new-employee">＋ Contratar empleado</button><button class="btn sm" data-action="new-department">＋ Nuevo departamento</button><button class="btn sm" data-action="apply-jefe">♻️ Reorganizar: jefe + 4</button></div>
+    <div class="field" style="margin-top:10px"><label>Ayudantes temporales máximos por encargo</label><input type="number" id="set_temps" min="0" max="6" value="${st.max_temps ?? 3}"></div>
     <h2>Conexiones externas</h2>
     ${S.integrations.map(i => `<div class="card small"><b>${esc(i.label)}</b> <span class="badge ${i.state === 'bloqueado' ? 's-failed' : 's-pending'}">${i.state === 'bloqueado' ? 'Bloqueado' : 'Pendiente de configurar'}</span><div class="muted">${esc(i.note)}</div></div>`).join('')}
     <h2>Seguridad y datos</h2>
@@ -501,7 +502,7 @@ function employeeForm() {
 let W = {};
 async function wizard(b, step = 1) {
   $('#modal').dataset.locked = W.allowClose ? '' : '1';
-  if (!W.started) W = { started: true, owner: b?.user || '', name: '', template: 'empresa', projects: [], engines: b?.engines, allowClose: W.allowClose };
+  if (!W.started) W = { started: true, owner: b?.user || '', name: '', template: 'jefe', projects: [], engines: b?.engines, allowClose: W.allowClose };
   if (b?.engines) W.engines = b.engines;
   const steps = `<div class="steps">${[1, 2, 3, 4].map(i => `<i class="${i <= step ? 'on' : ''}"></i>`).join('')}</div>`;
   if (step === 1) modal(`<h1>Bienvenido a ELIOT</h1><p class="muted">Tu oficina virtual de inteligencia artificial. Vamos a prepararla para este ordenador en 4 pasos.</p>${steps}
@@ -513,6 +514,7 @@ async function wizard(b, step = 1) {
     <p class="small muted">Con una sola IA ya funciona. Puedes añadir más cuando quieras (Ajustes → Inteligencias artificiales).</p>
     <div class="row"><button class="btn ghost" data-action="wiz" data-step="1">← Atrás</button><button class="btn sm" data-action="wiz-detect">🔄 Volver a detectar</button><div class="grow"></div><button class="btn gold" data-action="wiz" data-step="3">Siguiente →</button></div>`);
   if (step === 3) modal(`<h1>Tu equipo</h1><p class="muted">Elige con qué plantilla empezar. Luego puedes contratar, editar o despedir a quien quieras.</p>${steps}
+    <label class="card row" style="cursor:pointer"><input type="radio" name="w_tpl" value="jefe" ${W.template === 'jefe' ? 'checked' : ''}><div><b>Un jefe + 4 empleados (recomendado)</b><div class="small muted">ELIOT es el jefe con el que hablas. Dirige a Valeria (diseño y marketing), Carla (ventas), Lucía (investigación comercial) y Álex (crea oficinas para clientes). Contrata ayudantes temporales cuando hace falta (por ejemplo, un desarrollador para hacer una web).</div></div></label>
     <label class="card row" style="cursor:pointer"><input type="radio" name="w_tpl" value="empresa" ${W.template === 'empresa' ? 'checked' : ''}><div><b>Empresa completa</b><div class="small muted">ELIOT + 12 empleados: investigación, desarrollo, marketing y ventas, diseño y audiovisual, administración y finanzas, calidad y creación de oficinas (Elliot Manager).</div></div></label>
     <label class="card row" style="cursor:pointer"><input type="radio" name="w_tpl" value="desarrollo" ${W.template === 'desarrollo' ? 'checked' : ''}><div><b>Solo desarrollo</b><div class="small muted">ELIOT + desarrolladores + calidad. Ideal para gestionar webs y apps.</div></div></label>
     <div class="row"><button class="btn ghost" data-action="wiz" data-step="2">← Atrás</button><div class="grow"></div><button class="btn gold" data-action="wiz" data-step="4">Siguiente →</button></div>`);
@@ -626,7 +628,7 @@ const ACTIONS = {
   'save-settings': async () => {
     const routing = {}; ['low', 'normal', 'critical'].forEach(k => routing[k] = val('route_' + k).split(',').map(s => s.trim()).filter(Boolean));
     await patch('settings', { routing, limit_threshold: Number(val('set_limit')) / 100, concurrency: Number(val('set_conc')), task_timeout_min: Number(val('set_timeout')),
-      max_tasks_per_goal: Number(val('set_maxtasks')), daily_budget_usd: Number(val('set_budget')), global_instructions: $('#set_global').value, office_name: val('set_name') });
+      max_tasks_per_goal: Number(val('set_maxtasks')), max_temps: Number(val('set_temps')), daily_budget_usd: Number(val('set_budget')), global_instructions: $('#set_global').value, office_name: val('set_name') });
     toast('Ajustes guardados'); refresh();
   },
   'new-employee': () => employeeForm(),
@@ -635,6 +637,7 @@ const ACTIONS = {
     const r = await post('employees', { name: val('n_name'), role: val('n_role'), department_id: Number(val('n_dept')), specialty: val('n_spec'), functions: $('#n_func').value, color: $('#n_color').value });
     closeModal(); await refresh(); openDrawer(r.id, 'profile');
   },
+  'apply-jefe': async () => { if (confirm('Esto sustituye a todo el equipo actual por: ELIOT (jefe) + Valeria, Carla, Lucía y Álex. Los proyectos, encargos e historial se conservan. ¿Seguir?')) { await post('apply-template', { template: 'jefe' }); toast('Oficina reorganizada'); location.reload(); } },
   'new-department': async () => { const n = prompt('Nombre del departamento'); if (n) { await post('departments', { name: n }); refresh(); } },
   'backup': async () => { const r = await post('backup'); toast('Copia guardada: ' + esc(r.file)); },
   'changes': async () => {

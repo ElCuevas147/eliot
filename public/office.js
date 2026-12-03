@@ -34,7 +34,8 @@ export class Office {
     requestAnimationFrame(loop);
   }
 
-  setState(s) {
+  setState(full) {
+    const s = { ...full, employees: full.employees.filter(e => e.is_temp !== 2) };
     const prevKey = this.state ? this._layoutKey(this.state) : '';
     this.state = s;
     if (this._layoutKey(s) !== prevKey) { this._computeLayout(); if (!this.fitted) { this.fit(); this.fitted = true; } }
@@ -200,7 +201,15 @@ export class Office {
       ctx.fillText(goals.length ? `En curso: ${clip(goals[0].text, 34)}` : 'Libre', r.x + 64, r.y + WALL + 86);
       draw(ctx, 'plant', r.x + r.w - 56, r.y + r.h - 82, 40);
     }
-    if (r.kind === 'dept') draw(ctx, 'wall-outlet', r.x + r.w - 30, r.y + 30, 12);
+    if (r.kind === 'dept') {
+      draw(ctx, 'wall-outlet', r.x + r.w - 30, r.y + 30, 12);
+      if (!this.state.employees.some(e => e.department_id === r.dept.id)) {
+        ctx.font = '12px ui-monospace, monospace'; ctx.fillStyle = '#6b7280'; ctx.textAlign = 'center';
+        ctx.fillText(r.dept.key === 'apoyo' ? 'ELIOT contrata ayudantes aquí cuando hacen falta' : 'Sin empleados', r.x + r.w / 2, r.y + WALL + 80);
+        ctx.textAlign = 'left';
+        draw(ctx, 'coffee-machine', r.x + r.w / 2 - 20, r.y + WALL + 100, 40);
+      }
+    }
     ctx.restore();
     ctx.strokeStyle = 'rgba(255,255,255,.07)'; ctx.lineWidth = 2; ctx.strokeRect(r.x, r.y, r.w, r.h);
   }
@@ -247,8 +256,8 @@ export class Office {
     ctx.fillStyle = 'rgba(10,12,18,.88)'; roundRect(ctx, x - nameW / 2, y + 30, nameW, 18, 9); ctx.fill();
     ctx.fillStyle = lab.color; ctx.beginPath(); ctx.arc(x - nameW / 2 + 9, y + 39, 3.5, 0, 7); ctx.fill();
     ctx.fillStyle = '#f3f4f6'; ctx.fillText(e.name, x + 4, y + 39.5);
-    ctx.font = '10px ui-monospace, monospace'; ctx.fillStyle = '#9ca3af';
-    ctx.fillText(clip(e.role || '', 24), x, y + 56);
+    ctx.font = '10px ui-monospace, monospace'; ctx.fillStyle = e.is_temp ? '#fbbf24' : '#9ca3af';
+    ctx.fillText(clip(e.role || '', 26), x, y + 56);
     // destello al recibir actividad
     const f = this.flash.get(e.id);
     if (f && performance.now() - f < 900) { const a = 1 - (performance.now() - f) / 900; ctx.strokeStyle = `rgba(232,197,71,${a})`; ctx.lineWidth = 3; roundRect(ctx, x - 66, y - 96, 132, 160, 14); ctx.stroke(); }

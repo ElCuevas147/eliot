@@ -34,6 +34,61 @@ const DEPARTMENTS = [
 ];
 
 const T = (...k) => k;
+
+// Plantilla recomendada: un jefe + 4 empleados fijos + sala para ayudantes temporales.
+const DEPARTMENTS_JEFE = [
+  { key: 'direccion', name: 'Dirección', color: '#d4a017', description: 'ELIOT, el jefe. Es con quien hablas.' },
+  { key: 'marketing', name: 'Diseño y marketing', color: '#a855f7', description: 'Marca, diseño, webs (concepto), campañas y contenido.' },
+  { key: 'ventas', name: 'Ventas', color: '#ef4444', description: 'Propuestas, presupuestos, mensajes comerciales y seguimiento.' },
+  { key: 'investigacion', name: 'Investigación comercial', color: '#3b82f6', description: 'Mercado, competencia, clientes potenciales y precios.' },
+  { key: 'oficinas', name: 'Creación de oficinas', color: '#ec4899', description: 'Diseña oficinas de IA como esta para venderlas a clientes.' },
+  { key: 'apoyo', name: 'Equipo temporal', color: '#64748b', description: 'Ayudantes que ELIOT contrata para un trabajo concreto y se van al terminar.' },
+];
+const EMPLOYEES_JEFE = [
+  { dept: 'direccion', is_director: 1, name: 'ELIOT', role: 'Jefe', specialty: 'Dirigir la oficina y todos los proyectos',
+    personality: 'Claro, resolutivo y cercano. Contesta directo y delega el trabajo.',
+    functions: 'Es el único con quien habla el propietario. Entiende lo que pide (aunque pida varias cosas a la vez), lo reparte entre su equipo y ayudantes temporales, supervisa y entrega resultados.',
+    tools: T('leer', 'web'), tier: 'normal', color: '#d4a017' },
+  { dept: 'marketing', name: 'Valeria', role: 'Diseño y marketing', specialty: 'Marca, diseño web, campañas y redes',
+    personality: 'Creativa, visual y práctica.',
+    functions: 'Crea conceptos de marca, diseños y estructuras de webs, textos de marketing, campañas, calendarios de contenido y briefs para redes.',
+    tools: T('leer', 'escribir', 'web'), tier: 'auto', color: '#a855f7' },
+  { dept: 'ventas', name: 'Carla', role: 'Comercial de ventas', specialty: 'Propuestas, presupuestos y cierre',
+    personality: 'Cercana, persuasiva y orientada a resultados, sin exagerar.',
+    functions: 'Prepara propuestas comerciales, presupuestos, emails y mensajes de venta, guiones de llamada, seguimiento de clientes y argumentarios.',
+    tools: T('leer', 'escribir', 'web'), tier: 'auto', color: '#ef4444' },
+  { dept: 'investigacion', name: 'Lucía', role: 'Investigación comercial', specialty: 'Mercado, competencia y clientes potenciales',
+    personality: 'Rigurosa: cita fuentes y separa datos de suposiciones.',
+    functions: 'Investiga mercados, competidores, precios, proveedores y listas de clientes potenciales. Entrega informes y tablas con fuentes.',
+    tools: T('leer', 'escribir', 'web'), tier: 'auto', color: '#3b82f6' },
+  { dept: 'oficinas', name: 'Álex', role: 'Creador de oficinas IA', specialty: 'Oficinas de IA a medida para clientes (Elliot Manager)',
+    personality: 'Consultor: escucha, entiende el negocio y propone soluciones concretas.',
+    functions: 'Analiza la empresa de un cliente y lo que necesita, diseña su oficina (jefe, empleados, funciones, permisos, herramientas), prepara la propuesta, el presupuesto y el plan de implantación.',
+    tools: T('leer', 'escribir', 'web'), tier: 'auto', color: '#ec4899' },
+];
+
+// Perfiles de ayudantes temporales que ELIOT puede contratar.
+export const TEMP_PROFILES = {
+  desarrollador: { role: 'Desarrollador web (temporal)', specialty: 'Webs y apps: HTML, CSS, JavaScript, React, WordPress', tools: ['leer', 'escribir', 'web', 'terminal'], color: '#10b981' },
+  redactor: { role: 'Redactor (temporal)', specialty: 'Textos, artículos y contenidos', tools: ['leer', 'escribir', 'web'], color: '#94a3b8' },
+  analista: { role: 'Analista (temporal)', specialty: 'Datos, números y comparativas', tools: ['leer', 'escribir'], color: '#60a5fa' },
+  investigador: { role: 'Investigador (temporal)', specialty: 'Búsquedas y documentación', tools: ['leer', 'escribir', 'web'], color: '#38bdf8' },
+  disenador: { role: 'Diseñador (temporal)', specialty: 'Diseño visual y maquetación', tools: ['leer', 'escribir', 'web'], color: '#c084fc' },
+  asistente: { role: 'Asistente (temporal)', specialty: 'Tareas generales', tools: ['leer', 'escribir', 'web'], color: '#9ca3af' },
+};
+
+export function applyJefeTemplate(officeId) {
+  run('DELETE FROM employees WHERE office_id=?', officeId);
+  run('DELETE FROM departments WHERE office_id=?', officeId);
+  const ids = {};
+  DEPARTMENTS_JEFE.forEach((d, i) => { ids[d.key] = insert('departments', { office_id: officeId, ...d, sort: i }); });
+  for (const e of EMPLOYEES_JEFE) {
+    const { dept, ...rest } = e;
+    insert('employees', { office_id: officeId, department_id: ids[dept], ...rest, approval_tools: [], instructions: '', objectives: '' });
+  }
+  setSetting(officeId, 'concurrency', 4);
+  setSetting(officeId, 'max_temps', 3);
+}
 const EMPLOYEES = [
   { dept: 'direccion', is_director: 1, name: 'ELIOT', role: 'Director general', specialty: 'Organizar, delegar y supervisar',
     personality: 'Claro, ordenado y directo. Pregunta cuando falta información importante.',
@@ -94,20 +149,26 @@ export const GLOBAL_INSTRUCTIONS = `Trabajas en la oficina virtual del propietar
 - No inventes datos: si algo es una suposición, dilo. Cita fuentes cuando investigues en la web.
 - Nunca digas que has hecho algo que no has hecho.
 - No envíes correos, no publiques, no compres, no contrates y no borres nada: eso solo lo decide el propietario.
-- Guarda los entregables como archivos dentro de la carpeta del proyecto (en ELIOT-entregables/) cuando tengas permiso de escritura.
+- Documentos, informes y textos: guárdalos en ELIOT-entregables/ dentro de la carpeta del proyecto. Código y archivos de una web o app: en su sitio dentro del proyecto (no en ELIOT-entregables).
 - Termina con un resumen breve: qué has hecho, archivos creados y qué queda pendiente.`;
 
-export function seedOffice({ name, owner, template = 'empresa', projects = [] }) {
+export function seedOffice({ name, owner, template = 'jefe', projects = [] }) {
   const officeId = insert('offices', { name, owner, slug: name.toLowerCase().replace(/[^a-z0-9]+/g, '-') + '-' + Date.now().toString(36) });
   setSetting(officeId, 'global_instructions', GLOBAL_INSTRUCTIONS);
   setSetting(officeId, 'routing', DEFAULT_ROUTING);
-  setSetting(officeId, 'concurrency', 2);
+  setSetting(officeId, 'concurrency', 3);
+  setSetting(officeId, 'max_temps', 3);
   setSetting(officeId, 'daily_budget_usd', 0);       // 0 = sin límite de coste equivalente (las suscripciones no cobran aparte)
   setSetting(officeId, 'api_budget_block', true);    // nunca gastar API de pago sin permiso
   setSetting(officeId, 'task_timeout_min', 20);
   setSetting(officeId, 'max_tasks_per_goal', 8);
   setSetting(officeId, 'limit_threshold', 0.92);
 
+  if (template === 'jefe') {
+    applyJefeTemplate(officeId);
+    for (const p of projects) insert('projects', { office_id: officeId, name: p.name, description: p.description || '', folder: p.folder || null, color: p.color || null });
+    return officeId;
+  }
   const deptIds = {};
   const depts = template === 'desarrollo' ? DEPARTMENTS.filter(d => ['direccion', 'desarrollo', 'proyectos'].includes(d.key)) : DEPARTMENTS;
   depts.forEach((d, i) => { deptIds[d.key] = insert('departments', { office_id: officeId, ...d, sort: i }); });

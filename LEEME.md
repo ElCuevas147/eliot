@@ -8,6 +8,16 @@ Le cuentas a **ELIOT** (el director) lo que quieres conseguir y él:
 4. revisa el trabajo y pide correcciones si hace falta,
 5. te entrega un informe y los archivos.
 
+**Cómo está organizada (plantilla recomendada):** ELIOT es el **jefe** y el único con quien hablas. Dirige a 4 empleados fijos:
+- **Valeria**, diseño y marketing
+- **Carla**, comercial de ventas
+- **Lucía**, investigación comercial
+- **Álex**, crea oficinas como esta para venderlas a clientes
+
+Cuando hace falta alguien más (por ejemplo, un desarrollador para hacer una web), ELIOT **contrata un ayudante temporal**. Aparece en la sala "Equipo temporal" y se va al terminar.
+
+Puedes pedirle **varias cosas en un mismo mensaje** ("investiga X y mientras hazme una web de Y"). Las cosas que no dependen unas de otras se hacen **a la vez** (hasta 4 trabajando simultáneamente). ELIOT puede leer tu Escritorio y tus Documentos, trabajar en cualquiera de tus proyectos y crear la carpeta de un proyecto nuevo en el Escritorio.
+
 Funciona en **Mac y Windows**. Cada ordenador tiene su propia oficina, sus cuentas de IA y sus proyectos: nada se mezcla.
 
 ---

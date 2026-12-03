@@ -106,6 +106,13 @@ CREATE INDEX IF NOT EXISTS idx_activity ON activity(office_id, id);
 CREATE INDEX IF NOT EXISTS idx_usage ON usage(office_id, created_at);
 `);
 
+// migraciones sencillas (añadir columnas nuevas a bases de datos ya creadas)
+function addColumn(table, col, def) {
+  if (!db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
+}
+addColumn('employees', 'is_temp', 'INTEGER DEFAULT 0');   // 0 fijo · 1 temporal activo · 2 temporal ya terminado
+addColumn('employees', 'goal_id', 'INTEGER');
+
 export const all = (sql, ...p) => db.prepare(sql).all(...p);
 export const get = (sql, ...p) => db.prepare(sql).get(...p);
 export const run = (sql, ...p) => db.prepare(sql).run(...p);

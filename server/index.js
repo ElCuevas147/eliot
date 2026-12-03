@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { db, DATA_DIR, DB_PATH, all, get, run, insert, update, getSetting, setSetting, parseJSON } from './db.js';
 import { addClient, changed, log } from './bus.js';
 import { detectAll, status as engineStatus, engines, DEFAULT_ROUTING } from './engines/index.js';
-import { seedOffice, TOOLS, INTEGRATIONS } from './seed.js';
+import { seedOffice, applyJefeTemplate, GLOBAL_INSTRUCTIONS, TOOLS, INTEGRATIONS } from './seed.js';
 import * as work from './work.js';
 
 const PORT = Number(process.env.ELIOT_PORT || 4700);
@@ -86,7 +86,7 @@ const pick = (o, keys) => Object.fromEntries(keys.filter(k => o[k] !== undefined
 const EMP_FIELDS = ['name', 'role', 'specialty', 'personality', 'functions', 'instructions', 'objectives', 'color', 'avatar', 'tools', 'approval_tools', 'tier', 'engine_pref', 'model_override', 'department_id'];
 const PROJ_FIELDS = ['name', 'description', 'objectives', 'instructions', 'folder', 'budget_usd', 'status', 'color'];
 const AUTO_FIELDS = ['name', 'prompt', 'employee_id', 'project_id', 'schedule_kind', 'every_minutes', 'at_time', 'weekday', 'enabled'];
-const SETTING_KEYS = ['global_instructions', 'routing', 'concurrency', 'daily_budget_usd', 'task_timeout_min', 'max_tasks_per_goal', 'limit_threshold', 'owner_name'];
+const SETTING_KEYS = ['max_temps', 'roots', 'new_projects_dir', 'global_instructions', 'routing', 'concurrency', 'daily_budget_usd', 'task_timeout_min', 'max_tasks_per_goal', 'limit_threshold', 'owner_name'];
 
 function openFolder(p) {
   const cmd = process.platform === 'win32' ? `explorer "${p}"` : process.platform === 'darwin' ? `open "${p}"` : `xdg-open "${p}"`;
@@ -148,6 +148,19 @@ async function api(req, res, url) {
     changed(); return send(res, 200, { ok: true });
   }
   if (p === '/api/emergency' && m === 'POST') { const b = await body(req); work.emergencyStop(officeId, !!b.on); return send(res, 200, { ok: true }); }
+  if (p === '/api/apply-template' && m === 'POST') {
+    if (get("SELECT COUNT(*) n FROM tasks WHERE office_id=? AND status IN ('running','reviewing')", officeId).n) return send(res, 400, { error: 'Espera a que terminen las tareas en marcha' });
+    backup('antes-de-reorganizar');
+    run("UPDATE tasks SET status='cancelled', error='Equipo reorganizado' WHERE office_id=? AND status NOT IN ('done','failed','cancelled')", officeId);
+    run('UPDATE tasks SET employee_id=NULL WHERE office_id=?', officeId);
+    run('UPDATE messages SET employee_id=NULL WHERE office_id=?', officeId);
+    run('UPDATE approvals SET employee_id=NULL WHERE office_id=?', officeId);
+    run('DELETE FROM knowledge WHERE office_id=? AND employee_id IS NOT NULL', officeId);
+    applyJefeTemplate(officeId);
+    setSetting(officeId, 'global_instructions', GLOBAL_INSTRUCTIONS);
+    log(officeId, { kind: 'info', text: '♻️ Oficina reorganizada: ELIOT + Valeria, Carla, Lucía y Álex' });
+    return send(res, 200, { ok: true });
+  }
   if (p === '/api/backup' && m === 'POST') { const f = backup('manual'); log(officeId, { kind: 'info', text: 'Copia de seguridad creada' }); return send(res, 200, { file: f }); }
   if (p === '/api/changes') return send(res, 200, all('SELECT * FROM changes WHERE office_id=? ORDER BY id DESC LIMIT 200', officeId));
 
@@ -212,7 +225,7 @@ async function api(req, res, url) {
     const g = own('goals', id);
     if (!g) return send(res, 404, { error: 'Encargo no encontrado' });
     if (!seg[2]) return send(res, 200, { ...g, plan: parseJSON(g.plan, null),
-      tasks: all('SELECT t.*, e.name emp FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE goal_id=? ORDER BY t.id', id).map(t => ({ ...t, files: parseJSON(t.files, []), depends_on: parseJSON(t.depends_on, []) })),
+      tasks: all('SELECT t.*, e.name emp FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE t.goal_id=? ORDER BY t.id', id).map(t => ({ ...t, files: parseJSON(t.files, []), depends_on: parseJSON(t.depends_on, []) })),
       messages: all('SELECT * FROM messages WHERE goal_id=? ORDER BY id', id) });
     if (seg[2] === 'answer' && m === 'POST') { const b = await body(req); work.answerGoal(officeId, id, b.text); return send(res, 200, { ok: true }); }
     if (seg[2] === 'cancel' && m === 'POST') { work.cancelGoal(officeId, id); return send(res, 200, { ok: true }); }
