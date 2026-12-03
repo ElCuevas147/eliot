@@ -53,7 +53,7 @@ const EMPLOYEES_JEFE = [
   { dept: 'direccion', is_director: 1, name: 'ELIOT', role: 'Jefe', specialty: 'Dirigir la oficina y todos los proyectos',
     personality: 'Claro, resolutivo y cercano. Contesta directo y delega el trabajo.',
     functions: 'Es el único con quien habla el propietario. Entiende lo que pide (aunque pida varias cosas a la vez), lo reparte entre su equipo y ayudantes temporales, supervisa y entrega resultados.',
-    tools: T('leer', 'web'), tier: 'normal', color: '#d4a017' },
+    tools: ['leer', 'escribir', 'web', 'terminal', 'sistema'], tier: 'normal', color: '#d4a017' },
   { dept: 'marketing', name: 'Valeria', role: 'Diseño y marketing', specialty: 'Marca, diseño web, campañas y redes',
     personality: 'Creativa, visual y práctica.',
     functions: 'Crea conceptos de marca, diseños y estructuras de webs, textos de marketing, campañas, calendarios de contenido y briefs para redes.',
@@ -179,7 +179,7 @@ export function officeFromBlueprint(bp, owner = '') {
   const dir = insert('departments', { office_id: officeId, key: 'direccion', name: 'Dirección', color: '#d4a017', description: 'El jefe de la oficina', sort: 0 });
   insert('employees', { office_id: officeId, department_id: dir, is_director: 1, name: bp.jefe.nombre, role: 'Jefe', specialty: 'Dirigir la oficina',
     personality: bp.jefe.personalidad || 'Claro, resolutivo y cercano.', functions: bp.jefe.funciones || 'Habla con el propietario, reparte el trabajo y entrega resultados.',
-    tools: ['leer', 'web'], approval_tools: [], tier: 'normal', color: '#d4a017', instructions: '', objectives: '' });
+    tools: HEAD_TOOLS, approval_tools: [], tier: 'normal', color: '#d4a017', instructions: '', objectives: '' });
   const ids = {};
   bp.departamentos.forEach((d, i) => { ids[d.nombre] = insert('departments', { office_id: officeId, key: 'custom', name: d.nombre, color: d.color, description: d.descripcion, sort: i + 1 }); });
   insert('departments', { office_id: officeId, key: 'apoyo', name: 'Equipo temporal', color: '#64748b', description: 'Ayudantes temporales', sort: 99 });

@@ -114,7 +114,7 @@ function listDir(dir, n = 40) {
       .slice(0, n).map(d => d.name + (d.isDirectory() ? '/' : '')).join(', ');
   } catch (e) { return '(no se puede leer: ' + e.code + ')'; }
 }
-export const DEFAULT_ROOTS = () => ['Desktop', 'Escritorio', 'Documents', 'Documentos', 'Downloads', 'Descargas'].map(n => path.join(os.homedir(), n)).filter(d => fs.existsSync(d));
+export const DEFAULT_ROOTS = () => [os.homedir(), ...['Desktop', 'Escritorio', 'Documents', 'Documentos', 'Downloads', 'Descargas'].map(n => path.join(os.homedir(), n))].filter(d => fs.existsSync(d));
 export function roots(officeId) {
   return [...new Set([...DEFAULT_ROOTS(), ...getSetting(officeId, 'roots', [])])].filter(d => fs.existsSync(d));
 }
@@ -230,7 +230,8 @@ ${orgChart(staff)}
 Puedes contratar AYUDANTES TEMPORALES (subagentes) cuando un trabajo no encaje con nadie del equipo o para hacer cosas en paralelo (máximo ${maxTemps} por mensaje). Perfiles: ${Object.entries(TEMP_PROFILES).map(([k, v]) => `"${k}" (${v.specialty})`).join(', ')}. Por ejemplo, para hacer o modificar una web contrata un "desarrollador".
 
 Decide qué hacer:
-A) Si es una pregunta, un saludo o algo que puedes contestar tú (con la información de arriba o leyendo archivos), contesta en "respuesta" y deja "tareas" vacío.
+Tienes CONTROL TOTAL del ordenador del propietario: puedes leer cualquier archivo o carpeta (también PDFs, Descargas, etc.) y ejecutar comandos. Úsalo para responder con datos reales en vez de decir que no puedes.
+A) Si es una pregunta, un saludo o algo que puedes resolver tú en pocos pasos (leyendo archivos, mirando el ordenador o ejecutando algo rápido), hazlo y contesta en "respuesta" con "tareas" vacío.
 B) Si es trabajo, crea tareas. El propietario puede pedir VARIAS cosas en un mismo mensaje ("investiga X y mientras hazme Y"): crea tareas para todas y, si no dependen unas de otras, NO pongas "depende_de" para que se hagan A LA VEZ.
 - Cada tarea: "empleado_id" del JEFE del departamento que corresponda (lo normal), de un empleado concreto si es algo muy pequeño, o "temporal" si no encaja en ningún departamento.
 - "proyecto": el nombre EXACTO de un proyecto de la lista si la tarea es sobre él. Si hay que crear algo nuevo (una web nueva, por ejemplo), pon "nuevo_proyecto" con un nombre corto y se creará su carpeta.
@@ -247,7 +248,7 @@ Responde SOLO con JSON:
 
   const readable = [...new Set([...all('SELECT folder FROM projects WHERE office_id=? AND folder IS NOT NULL', officeId).map(r => r.folder), ...roots(officeId)])].filter(d => fs.existsSync(d));
   const cwd = project?.folder && fs.existsSync(project.folder) ? project.folder : (readable[0] || workspaceFor(officeId, null));
-  const res = await callAI(officeId, { emp: { ...dir, tools: JSON.stringify(['leer']) }, tier: maxTier('normal', goal.importance), needsTools: readable.length > 0,
+  const res = await callAI(officeId, { emp: dir, tier: maxTier('normal', goal.importance), needsTools: true,
     prompt, system: systemFor(officeId, dir, project), cwd, addDirs: readable.filter(d => d !== cwd), goalId, projectId: goal.project_id,
     onEvent: ev => { if (ev.kind === 'tool') setEmp(dir.id, 'working', `${ev.name}${ev.detail ? ': ' + ev.detail : ''}`); } });
   setEmp(dir.id, 'idle');

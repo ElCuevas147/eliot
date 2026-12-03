@@ -14,7 +14,7 @@ Le cuentas a **ELIOT** (el director) lo que quieres conseguir y él:
 - **Lucía**, investigación comercial
 - **Álex**, crea oficinas como esta para venderlas a clientes
 
-**Jerarquía:** tú hablas con ELIOT, que reparte el trabajo entre los **jefes de departamento**. Cada jefe lo reparte entre **sus 2 agentes** (y contrata ayudantes temporales para su departamento si hace falta más gente), revisa lo que hacen, pide correcciones, une el resultado y se lo entrega a ELIOT. **Los jefes de departamento tienen control total del ordenador** (cualquier comando y archivo). Solo se bloquean acciones catastróficas: borrar el disco o tu carpeta de usuario, `sudo`, formatear, apagar el equipo y `git push --force`.
+**Jerarquía:** tú hablas con ELIOT, que reparte el trabajo entre los **jefes de departamento**. Cada jefe lo reparte entre **sus 2 agentes** (y contrata ayudantes temporales para su departamento si hace falta más gente), revisa lo que hacen, pide correcciones, une el resultado y se lo entrega a ELIOT. **ELIOT y los jefes de departamento tienen control total del ordenador** (cualquier carpeta de tu usuario, cualquier archivo y cualquier comando). Solo se bloquean acciones catastróficas: borrar el disco o tu carpeta de usuario, `sudo`, formatear, apagar el equipo y `git push --force`.
 
 **Informes en PDF:** cada encargo genera un informe completo en PDF (lo que pediste, la respuesta, quién hizo qué, el resultado completo de cada uno, las revisiones, los archivos, el coste y la cronología). El mensaje de ELIOT lleva un enlace para abrirlo. Se guarda en la carpeta del proyecto y en `~/.eliot/informes`. Para crearlo hace falta Chrome o Edge instalado; si no hay, se abre la versión web, que puedes guardar como PDF.
 
