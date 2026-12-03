@@ -298,3 +298,5 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .file-row + .file-row { border-top: 1px solid var(--line); }
 .file-row .fi { width: 20px; text-align: center; }
 .file-row .fn { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+
+.spend { margin-left: auto; font-size: 11.5px; color: var(--faint); align-self: center; white-space: nowrap; }

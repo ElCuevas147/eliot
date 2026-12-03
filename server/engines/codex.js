@@ -3,6 +3,7 @@
 // en un equipo que tenga Codex instalado.
 import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { spawnCli, killTree, onLines, version } from './proc.js';
 
 export const id = 'codex';
@@ -10,7 +11,9 @@ export const label = 'ChatGPT (Codex)';
 export const models = [
   { id: '', label: 'Modelo por defecto de tu cuenta', tier: 'normal' },
 ];
-export const limits = { status: 'unknown' };
+export const limits = { status: 'unknown', five: null, week: null };
+// Nivel de la tarea → esfuerzo de razonamiento de ChatGPT (menos esfuerzo = menos gasto del plan)
+const EFFORT = { low: 'low', normal: 'medium', critical: 'high' };
 
 export async function detect() {
   const v = await version('codex');
@@ -22,6 +25,7 @@ export function run(opts) {
   return new Promise(resolve => {
     const args = ['exec', '--json', '--skip-git-repo-check', '--sandbox', 'workspace-write'];
     if (opts.model) args.push('--model', opts.model);
+    args.push('-c', `model_reasoning_effort=${EFFORT[opts.tier] || 'medium'}`);
     args.push('-');
     const cwd = opts.cwd && fs.existsSync(opts.cwd) ? opts.cwd : os.homedir();
     let child;
@@ -40,6 +44,13 @@ export function run(opts) {
       if (ev.type === 'item.completed' && item.type === 'agent_message') { res.text = item.text || res.text; opts.onEvent?.({ kind: 'text', text: item.text }); }
       if (ev.type === 'item.started' && item.type === 'command_execution') opts.onEvent?.({ kind: 'tool', name: 'Comando', detail: String(item.command || '').slice(0, 120) });
       if (ev.type === 'item.started' && item.type === 'file_change') opts.onEvent?.({ kind: 'tool', name: 'Edición', detail: '' });
+      if (ev.type === 'item.completed' && item.type === 'file_change') for (const c of item.changes || []) if (c?.path) opts.onEvent?.({ kind: 'tool', name: 'Write', detail: c.path, path: path.isAbsolute(c.path) ? c.path : path.join(cwd, c.path) });
+      // Límites del plan de ChatGPT, si Codex los informa (según la versión)
+      const rl = ev.rate_limits || ev.rateLimits || ev.msg?.rate_limits || ev.info?.rate_limits;
+      if (rl) {
+        const w = x => x ? { utilization: (x.used_percent ?? x.usedPercent ?? 0) / 100, resetsAt: x.resets_at ?? (x.resets_in_seconds != null ? Math.round(Date.now() / 1000 + x.resets_in_seconds) : null) } : null;
+        limits.five = w(rl.primary) || limits.five; limits.week = w(rl.secondary) || limits.week; limits.updated = Date.now();
+      }
       if (ev.type === 'turn.completed') {
         res.ok = true;
         res.tokens_in = ev.usage?.input_tokens || 0;

@@ -266,8 +266,10 @@ export const GLOBAL_INSTRUCTIONS = `Trabajas en la oficina virtual del propietar
 - No inventes datos: si algo es una suposición, dilo. Cita fuentes cuando investigues en la web.
 - Nunca digas que has hecho algo que no has hecho.
 - No envíes correos, no publiques, no compres, no contrates y no borres nada: eso solo lo decide el propietario.
-- Documentos, informes y textos: guárdalos en ELIOT-entregables/ dentro de la carpeta del proyecto. Código y archivos de una web o app: en su sitio dentro del proyecto (no en ELIOT-entregables).
-- Termina con un resumen breve: qué has hecho, archivos creados y qué queda pendiente.`;
+- Céntrate en la tarea y en entregar lo que se necesita. Sé breve y eficiente: no des pasos innecesarios.
+- NO crees archivos ni carpetas para explicar lo que haces (nada de .md de notas, resúmenes o informes): eso va en tu respuesta.
+- Crea archivos SOLO cuando la tarea pida un archivo concreto (una imagen, un SVG, una web, código, un Excel, un documento que el propietario quiere). Guárdalos en la carpeta del proyecto, en su sitio.
+- Termina con una respuesta corta: el resultado y, si los hay, los archivos creados.`;
 
 export function seedOffice({ name, owner, template = 'jefe', projects = [] }) {
   const officeId = insert('offices', { name, owner, slug: name.toLowerCase().replace(/[^a-z0-9]+/g, '-') + '-' + Date.now().toString(36) });

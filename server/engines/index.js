@@ -27,6 +27,7 @@ function limited(engineId, officeId) {
   const e = engines[engineId];
   if (e.limits.status === 'rejected') return true;
   const threshold = getSetting(officeId, 'limit_threshold', 0.92);
+  if (engineId === 'codex' && ((e.limits.five?.utilization ?? 0) >= threshold || (e.limits.week?.utilization ?? 0) >= Math.max(threshold, 0.97))) return true;
   if (engineId === 'claude' && e.limits.week?.utilization != null && e.limits.week.utilization >= Math.max(threshold, 0.97)) {
     if (e.limits.week.resetsAt && Date.now() / 1000 > e.limits.week.resetsAt) e.limits.week.utilization = 0; else return true;
   }

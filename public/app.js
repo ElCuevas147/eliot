@@ -253,7 +253,7 @@ const LIVE = {
       return;
     }
     const nearBottom = L.scrollHeight - L.scrollTop - L.clientHeight < 80;
-    const prev = L.dataset.sig, sig = S.goals.map(g => g.id + g.status + (g.last_reply || '').length + ':' + (g.files || []).length).join('|');
+    const prev = L.dataset.sig, sig = S.goals.map(g => g.id + g.status + (g.last_reply || '').length + ':' + (g.files || []).length + ':' + (g.spend?.n || 0)).join('|');
     if (prev === sig) return;
     L.dataset.sig = sig;
     L.innerHTML = [...S.goals].reverse().map(g => {
@@ -270,7 +270,8 @@ const LIVE = {
         ${g.status === 'needs_info' ? `<div class="row" style="margin-top:8px"><input type="text" class="grow" id="ans${g.id}" placeholder="Responde a ELIOT"><button class="btn primary sm" data-action="answer-goal" data-id="${g.id}">Responder</button></div>` : ''}
         <div class="acts">
           ${ts.length ? `<button class="btn sm" data-action="view-goal" data-id="${g.id}">${g.report && ['done', 'failed'].includes(g.status) ? 'Ver informe' : 'Ver detalle'}</button>` : ''}
-          ${g.needs_report || g.pdf ? `<a class="btn sm" href="/informe/${g.id}.pdf" target="_blank" rel="noopener">${['done', 'failed'].includes(g.status) ? 'Informe PDF' : 'PDF'}</a>` : ''}
+          ${g.needs_report || g.pdf ? `<a class="btn sm" href="/informe/${g.id}.pdf" target="_blank" rel="noopener">Informe PDF</a>` : ['done', 'failed'].includes(g.status) && ts.length ? `<a class="btn sm ghost" href="/informe/${g.id}.pdf" target="_blank" rel="noopener" title="ELIOT no lo creyó necesario. Crearlo usa un poco de tu plan.">Crear informe</a>` : ''}
+          ${g.spend?.n ? `<span class="spend" title="Modelos: ${esc((g.spend.models || '').replace(/,/g, ', '))}">${modelBadge(g.spend.models)} · ${money(g.spend.c)}</span>` : ''}
           ${['planning', 'running', 'needs_info'].includes(g.status) ? `<button class="btn sm ghost" data-action="cancel-goal" data-id="${g.id}">Cancelar</button>` : ''}
         </div>
       </div>`;
@@ -355,6 +356,10 @@ function taskRow(t) {
 }
 
 // ---------- consumo ----------
+function modelBadge(models = '') {
+  const m = String(models || '');
+  return m.includes('opus') ? 'Opus' : m.includes('sonnet') && m.includes('haiku') ? 'Haiku + Sonnet' : m.includes('sonnet') ? 'Sonnet' : m.includes('haiku') ? 'Haiku' : m.split(',')[0] || 'IA';
+}
 const PURPOSE = { plan: 'ELIOT pensando y repartiendo', reparto: 'Jefes repartiendo', trabajo: 'Trabajo de los agentes', unir: 'Jefes uniendo resultados', revision: 'Revisiones', informe: 'Informes finales', documento: 'Redactar los PDF', chat: 'Chats directos' };
 const MODEL_NAME = m => ({ haiku: 'Haiku (barato)', sonnet: 'Sonnet (normal)', opus: 'Opus (el mejor, caro)', '': 'por defecto' }[m] ?? m);
 function resetText(ts) {
@@ -393,6 +398,7 @@ function costsView() {
     ${tips.map(t => `<div class="notice" style="margin:10px 0 0">${t}</div>`).join('')}
     <h2>En qué se gasta <span class="small muted">(últimos 7 días)</span></h2>
     ${U.byPurpose.length ? U.byPurpose.map(p => `<div style="margin-bottom:8px"><div class="row between small"><span>${esc(PURPOSE[p.purpose] || p.purpose)}</span><span>${Math.round((p.cost || 0) / totalP * 100)}% · ${p.calls} llamadas</span></div><div class="meter"><i style="width:${(p.cost || 0) / totalP * 100}%;background:var(--gold)"></i></div></div>`).join('') : '<div class="small faint">Todavía no hay datos.</div>'}
+    ${U.byGoal?.length ? `<h2>Encargos que más han gastado <span class="small muted">(7 días)</span></h2>${U.byGoal.map(g => `<div class="row between small" style="padding:6px 0;border-bottom:1px solid var(--line)"><a href="#" data-action="view-goal" data-id="${g.id}" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text)">${esc(g.text)}</a><span class="muted">${g.calls} llamadas · ${money(g.cost)}</span></div>`).join('')}` : ''}
     <h2>Hoy por modelo</h2>
     <table><tr><th>IA y modelo</th><th class="num">Llamadas</th><th class="num">Tokens</th><th class="num">Parte</th></tr>
     ${U.byModelToday.map(m => `<tr><td>${esc(m.engine)} · ${esc(MODEL_NAME(m.model))}</td><td class="num">${m.calls}</td><td class="num">${Math.round((m.tokens || 0) / 1000)} mil</td><td class="num">${Math.round((m.cost || 0) / totalM * 100)}%</td></tr>`).join('') || '<tr><td colspan=4 class="faint">Sin uso hoy</td></tr>'}</table>

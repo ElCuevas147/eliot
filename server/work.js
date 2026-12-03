@@ -115,7 +115,7 @@ async function callAI(officeId, { emp, tier, needsTools, prompt, system, cwd, ta
     const touched = new Set(), userOnEvent = onEvent;
     onEvent = ev => { if (ev.kind === 'tool' && WRITE_TOOLS.has(ev.name) && ev.path) touched.add(resolveHome(ev.path)); userOnEvent?.(ev); };
     const res = await engines[pick.engine].run({
-      prompt, system, model: pick.model, cwd, signal, onEvent, timeoutMs,
+      prompt, system, model: pick.model, cwd, signal, onEvent, timeoutMs, tier,
       tools: needsTools ? t.tools : [], allow: needsTools ? t.allow : [], deny: t.deny,
       resume: pick.engine === 'claude' ? resume : null, addDirs: [...(addDirs || []), ...(needsTools && t.keys.includes('sistema') ? [os.homedir()] : [])],
     });
@@ -123,10 +123,11 @@ async function callAI(officeId, { emp, tier, needsTools, prompt, system, cwd, ta
     res.files = mergeFiles([...touched].filter(f => { try { return fs.statSync(f).isFile(); } catch { return false; } }), extractPaths(res.text, cwd));
     if (res.tokens_in || res.tokens_out || res.cost_usd) {
       insert('usage', { office_id: officeId, employee_id: emp?.id ?? null, task_id: task?.id ?? null, project_id: projectId ?? task?.project_id ?? null,
-        engine: pick.engine, model: res.model, billing: res.billing || 'subscription', cost_usd: res.cost_usd || 0, purpose,
+        engine: pick.engine, model: pick.engine === 'codex' ? `${res.model} (${{ low: 'rápido', normal: 'medio', critical: 'a fondo' }[tier] || 'medio'})` : res.model, billing: res.billing || 'subscription', cost_usd: res.cost_usd || 0, purpose, goal_id: goalId ?? task?.goal_id ?? null,
         tokens_in: res.tokens_in || 0, tokens_out: res.tokens_out || 0 });
     }
     if (pick.engine === 'claude') setSetting(0, 'claude_limits', engines.claude.limits);
+    if (pick.engine === 'codex') setSetting(0, 'codex_limits', engines.codex.limits);
     if (res.rateLimited && !signal?.aborted) {
       log(officeId, { employee_id: emp?.id, task_id: task?.id, goal_id: goalId, kind: 'warning', text: `${pick.engine} ha llegado al límite del plan. Paso el trabajo a otra IA.` });
       exclude.push(pick.engine);
@@ -153,8 +154,8 @@ function officeContext(officeId, project) {
   const active = all("SELECT t.title, t.status, e.name FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE t.office_id=? AND t.status NOT IN ('done','failed','cancelled') LIMIT 15", officeId);
   return [
     `Proyectos de la oficina (${projects.length}):`,
-    projects.length ? projects.map(p => `- "${p.name}"${p.folder ? ` — carpeta: ${p.folder}` : ''}${p.description ? ` — ${p.description}` : ''}${p.folder ? `\n  Contenido: ${listDir(p.folder)}` : ''}`).join('\n') : '- (ninguno todavía)',
-    `\nCarpetas del ordenador a las que tienes acceso de lectura: ${roots(officeId).map(r => `${r} (contiene: ${listDir(r, 60)})`).join('\n')}`,
+    projects.length ? projects.map(p => `- "${p.name}"${p.folder ? ` — carpeta: ${p.folder}` : ''}${p.description ? ` — ${p.description.slice(0, 120)}` : ''}${project && p.id === project.id && p.folder ? `\n  Contenido: ${listDir(p.folder, 25)}` : ''}`).join('\n') : '- (ninguno todavía)',
+    `\nPuedes mirar cualquier carpeta del ordenador (${roots(officeId).map(r => path.basename(r) || r).join(', ')}…) con tus herramientas si lo necesitas.`,
     project ? `\nEl propietario ha elegido el proyecto "${project.name}".` : '',
     active.length ? `\nTrabajo en curso ahora mismo:\n${active.map(t => `- ${t.title} (${t.name}, ${t.status})`).join('\n')}` : '',
   ].join('\n');
@@ -254,6 +255,7 @@ export async function planGoal(officeId, goalId) {
 ${history.split('\n').length > 1 ? `\nConversación previa sobre esto:\n${history}\n` : ''}${recent.length ? `\nÚltimas cosas que te pidió (por contexto):\n${recent.map(r => `- ${r.text.slice(0, 150)}`).join('\n')}\n` : ''}
 ${officeContext(officeId, project)}
 
+Sé eficiente: céntrate en hacer lo que se pide, sin pasos ni archivos innecesarios.
 Tu organización. Tú hablas con los JEFES DE DEPARTAMENTO: asígnales el trabajo de su área (empleado_id del jefe) y ellos lo reparten entre su equipo, lo revisan y te entregan un resultado unido.
 ${orgChart(staff)}
 
@@ -268,7 +270,7 @@ B) Si es trabajo, crea tareas. El propietario puede pedir VARIAS cosas en un mis
 - Máximo ${maxTasks} tareas. Una sola si basta.
 - "importancia" decide el modelo y el gasto. AHORRA: usa "low" (modelo barato, Haiku) por defecto: buscar en internet, recopilar datos, listas, resúmenes, textos cortos o medianos, emails, posts, imágenes/SVG, cambios sencillos en archivos o webs. "normal" (Sonnet) SOLO si exige razonamiento complejo, código difícil o un documento largo de mucha calidad. "critical" (Opus) solo cuando TÚ veas que de verdad lo necesita: decisiones de negocio caras, código en producción, contratos o dinero. El propietario no elige la calidad: la decides tú en cada tarea. Si un resultado barato no es suficiente, el sistema lo repetirá con un modelo mejor automáticamente, así que empieza barato.
 - "necesita_herramientas": true si debe buscar en internet o leer/crear archivos.
-- "requiere_aprobacion": true si implica publicar, contactar a terceros, gastar dinero o tocar algo en producción.
+- "requiere_aprobacion": true SOLO si la tarea va a hacer algo real e irreversible: publicar o enviar de verdad, contactar a terceros, gastar dinero o tocar algo en producción. Redactar borradores, textos, posts o emails (sin enviarlos) NO necesita aprobación.
 - En "respuesta" puedes además decirle al propietario en una frase cómo lo has repartido.
 C) Puedes ESPECIALIZAR o reconfigurar a tu equipo si el propietario lo pide (o si claramente ayuda): usa "actualizar_empleados" con el id y los campos que cambian ("especialidad", "funciones", "instrucciones", "objetivos", "cargo"). Escríbelos completos y concretos para su sector. Se aplican de verdad y quedan registrados.
 D) Pregunta ("preguntas", máximo 2) solo si falta algo imprescindible.${asked ? ' Ya preguntaste antes: NO vuelvas a preguntar; avanza con suposiciones razonables y dilas.' : ' Prefiere avanzar con suposiciones razonables (y decirlas).'}
@@ -426,6 +428,7 @@ function scheduleOffice(officeId) {
     }
     busy.add(t.employee_id);
     running++;
+    if (t.kind === 'dept' && !t.phase && t.importance === 'low') { update('tasks', t.id, { phase: 'solo' }); t.phase = 'solo'; log(officeId, { task_id: t.id, employee_id: t.employee_id, kind: 'plan', text: `Tarea sencilla: la hace el jefe directamente, sin repartir` }); }
     const job = t.kind === 'dept' && !t.phase ? runDelegation(officeId, t.id) : runTask(officeId, t.id);
     job.catch(e => {
       update('tasks', t.id, { status: 'failed', error: e.message, finished_at: now() });
@@ -455,8 +458,8 @@ async function runTask(officeId, taskId) {
   if (depWork.length) setEmp(emp.id, 'collaborating', 'Leyendo el trabajo de ' + depWork.map(d => d.name).join(', '));
 
   const prompt = [
-    goal && `Encargo general del propietario: ${goal.text}`,
-    `# Tu tarea: ${t.title}\n${t.description}`,
+    goal && `Contexto (lo que pidió el propietario, puede incluir cosas que hacen otros compañeros): ${goal.text}`,
+    `# Tu tarea (haz SOLO esto, no lo que corresponde a otros): ${t.title}\n${t.description}`,
     t.expected && `Resultado esperado: ${t.expected}`,
     depWork.length && `# Trabajo previo de tus compañeros (úsalo)\n${depWork.map(d => `## ${d.name} — ${d.title}\n${(d.result || '').slice(0, 8000)}`).join('\n\n')}`,
     children.length && `# Trabajo de tu equipo\nEres el jefe de este departamento. Tu equipo ha terminado sus partes: revísalas, corrige o completa lo que haga falta y entrega a ELIOT UN resultado final completo y unido. Usa herramientas solo si de verdad necesitas comprobar algo. LO MÁS IMPORTANTE: tu respuesta final debe contener el entregable entero escrito (el texto del email, la tabla, el informe...), no una descripción de lo que has hecho.\n\n${children.map(c => `## ${c.name} — ${c.title} (${c.status})${c.review ? `\nRevisión: ${c.review}` : ''}\n${(c.result || c.error || '').slice(0, 9000)}`).join('\n\n')}`,
@@ -500,20 +503,16 @@ async function runTask(officeId, taskId) {
     return;
   }
 
-  // Guardar el entregable como archivo real
   const files = [];
-  try {
-    const outDir = path.join(cwd, 'ELIOT-entregables', `${t.goal_id || 'sueltas'}-${slug(goal?.text || 'tareas').slice(0, 30)}`);
-    fs.mkdirSync(outDir, { recursive: true });
-    const f = path.join(outDir, `${t.ref || t.id}-${slug(t.title)}.md`);
-    fs.writeFileSync(f, `# ${t.title}\n\n_Hecho por ${emp.name} · ${res.engine} ${res.model} · ${new Date().toLocaleString('es-ES')}_\n\n${res.text}\n`);
-    files.push(f);
-  } catch (e) { log(officeId, { task_id: taskId, kind: 'warning', text: 'No se pudo guardar el archivo: ' + e.message }); }
-
   update('tasks', taskId, { status: 'reviewing', result: res.text, files, outputs: mergeFiles(parseJSON(t.outputs, []), res.files || []) });
   setEmp(emp.id, 'idle');
   log(officeId, { employee_id: emp.id, task_id: taskId, kind: 'done', text: `${emp.name} entrega "${t.title}" (${res.reason})` });
-  await reviewTask(officeId, taskId);
+  if (t.importance === 'low' && t.attempts === 0 && t.phase !== 'consolidate') {
+    // tarea sencilla: no se gasta otra llamada en revisarla
+    update('tasks', taskId, { status: 'done', review: 'Sin revisión (tarea sencilla)', finished_at: now() });
+    if (!t.parent_id) notify(officeId, { kind: 'done', title: `${emp.name} ha terminado: ${t.title}`, text: (res.text || '').slice(0, 400), employee_id: emp.id, goal_id: t.goal_id, task_id: taskId });
+    if (t.parent_id) checkParent(officeId, t.parent_id); else checkGoal(officeId, t.goal_id);
+  } else await reviewTask(officeId, taskId);
   setTimeout(tick, 300);
 }
 
@@ -579,13 +578,13 @@ async function runDelegation(officeId, taskId) {
 # ${t.title}
 ${t.description}
 ${t.expected ? 'Resultado esperado: ' + t.expected : ''}
-${goal ? 'Contexto (lo que pidió el propietario): ' + goal.text : ''}
+${goal ? 'Contexto (lo que pidió el propietario; otras partes las hacen otros departamentos, tú solo lo tuyo): ' + goal.text : ''}
 ${depWork.length ? `\nTrabajo previo de otros departamentos que debéis usar:\n${depWork.map(d => `## ${d.name} — ${d.title}\n${(d.result || '').slice(0, 4000)}`).join('\n\n')}` : ''}
 
 Tu equipo:
 ${team.map(m => `- id ${m.id}: ${m.name}, ${m.role}. ${m.specialty || ''}. Herramientas: ${parseJSON(m.tools, []).join(', ')}${m.paused ? ' [EN PAUSA]' : ''} · tareas en cola: ${load(m.id)}`).join('\n') || '- (nadie todavía)'}
 
-Reparte el trabajo entre tu equipo (lo normal es una parte para cada uno, trabajando a la vez). Si hace falta más gente de la que tienes, contrata ayudantes temporales para tu departamento ("temporal" con un perfil: ${Object.keys(TEMP_PROFILES).join(', ')}; máximo ${maxTemps}). Si es tan pequeño que lo haces tú en un paso, pon "lo_hago_yo": true.
+Decide cuánta gente hace falta DE VERDAD (cada persona gasta). Si se puede hacer en un paso por una sola persona (un texto, un post, una imagen, una búsqueda sencilla), pon "lo_hago_yo": true o asígnala a UNA persona. Reparte entre varias solo si son partes grandes e independientes. Contrata ayudantes temporales solo si tu equipo está ocupado o no sabe hacerlo ("temporal" con un perfil: ${Object.keys(TEMP_PROFILES).join(', ')}; máximo ${maxTemps}). Si es tan pequeño que lo haces tú en un paso, pon "lo_hago_yo": true.
 Reglas: máximo ${maxSub} subtareas; instrucciones claras y completas; si una parte necesita otra, usa "depende_de". "importancia" decide el modelo: usa "low" (barato) por defecto y "normal" solo si la parte exige razonamiento complejo, código difícil o un texto largo de mucha calidad. Si la tarea es pequeña, mejor "lo_hago_yo" o una sola subtarea: cada persona extra gasta.
 
 Responde SOLO JSON:
@@ -674,9 +673,9 @@ async function writeDoc(officeId, goalId) {
 «${g.text}»
 
 Este es el trabajo que ha hecho el equipo:
-${material.slice(0, 40000)}
+${material.slice(0, 24000)}
 
-${tasks.length && g.report ? `Conclusión del director:\n${g.report.slice(0, 6000)}` : ''}
+
 
 Convierte esto en un DOCUMENTO para leer y entender, como el que entregaría una buena consultora.
 - Solo la información útil: lo que se ha investigado, descubierto, propuesto o creado. Ordénalo por temas con títulos claros (sin numerarlos).
@@ -729,46 +728,27 @@ function finishQuick(officeId, goalId) {
 async function reportGoal(officeId, goalId) {
   const goal = get('SELECT * FROM goals WHERE id=?', goalId);
   const dir = director(officeId);
-  const tasks = all(`SELECT t.*, e.name AS emp, (SELECT GROUP_CONCAT(DISTINCT e2.name) FROM tasks c JOIN employees e2 ON e2.id=c.employee_id WHERE c.parent_id=t.id) AS team FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE t.goal_id=? AND t.parent_id IS NULL ORDER BY t.id`, goalId);
-  for (const t of tasks) if (t.team) t.emp = `${t.emp} (con ${t.team})`;
-  const cost = get('SELECT COALESCE(SUM(cost_usd),0) c FROM tasks WHERE goal_id=?', goalId).c;
-  setEmp(dir.id, 'thinking', 'Preparando el informe final');
-  const res = await callAI(officeId, { emp: { ...dir, tools: '[]' }, tier: goal.importance === 'critical' ? 'critical' : 'normal', needsTools: false, purpose: 'informe',
-    system: systemFor(officeId, dir, null),
-    prompt: `Prepara el informe final para el propietario sobre este encargo: "${goal.text}"
-
-Trabajo realizado:
-${tasks.map(t => `## ${t.title} — ${t.emp} — estado: ${t.status}${t.review ? ' — revisión: ' + t.review : ''}${t.error ? ' — error: ' + t.error : ''}
-Archivos: ${parseJSON(t.files, []).join(', ') || 'ninguno'}
-${(t.result || '').slice(0, 5000)}`).join('\n\n')}
-
-Escribe en markdown, claro y sin relleno, con estas secciones:
-## Resultado
-(la propuesta o conclusión final, integrando el trabajo de todos: esto es lo más importante)
-## Qué se ha hecho y quién
-## Archivos generados
-## Problemas encontrados
-## Pendiente / próximos pasos
-## ¿Necesita tu aprobación?
-No inventes nada que no esté en el trabajo realizado.`, goalId });
-  const header = `_Coste equivalente registrado: ${cost.toFixed(3)} $ · ${tasks.length} tareas_\n\n`;
-  const report = res.ok ? header + res.text : header + 'No se pudo generar el informe automático (' + res.error + '). Resultados:\n\n' + tasks.map(t => `### ${t.title} (${t.emp}, ${t.status})\n${t.result || t.error || ''}`).join('\n\n');
+  const tasks = all('SELECT status FROM tasks WHERE goal_id=? AND parent_id IS NULL', goalId);
+  setEmp(dir.id, 'thinking', 'Preparando el informe');
+  // Una sola llamada: el documento del PDF. El resumen del chat sale de él, sin gastar otra vez.
+  update('goals', goalId, { doc: null });
+  await writeDoc(officeId, goalId).catch(() => null);
+  const doc = parseJSON(get('SELECT doc FROM goals WHERE id=?', goalId).doc, null);
   const failed = tasks.some(t => t.status === 'failed');
-  update('goals', goalId, { status: failed ? 'failed' : 'done', report: report + `\n\n📄 [Abrir informe completo en PDF](${pdfLink(goalId)})`, finished_at: now() });
-  await ensureDoc(officeId, goalId).catch(() => null);
+  const report = doc ? [
+    `**${doc.titulo || goal.text}**`,
+    doc.subtitulo || '',
+    (doc.en_resumen || []).length ? (doc.en_resumen || []).map(x => '- ' + x).join('\n') : '',
+    (doc.recomendaciones || []).length ? '**Recomendaciones**\n' + doc.recomendaciones.map(x => '- ' + x).join('\n') : '',
+    (doc.siguientes_pasos || []).length ? '**Siguientes pasos**\n' + doc.siguientes_pasos.map(x => '- ' + x).join('\n') : '',
+  ].filter(Boolean).join('\n\n') : 'Terminado. El informe no se pudo redactar; tienes el trabajo de cada uno en "Ver detalle".';
+  update('goals', goalId, { status: failed ? 'failed' : 'done', report, finished_at: now() });
   const pdf = await makePDF(goalId).catch(() => null);
-  insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text: `📋 Informe listo: ${goal.text.slice(0, 80)}\n\n📄 [Abrir informe completo en PDF](${pdfLink(goalId)})${pdf ? '' : ' (no encontré Chrome/Edge para crear el PDF: se abrirá la versión web, que puedes guardar como PDF)'}` });
-  insert('approvals', { office_id: officeId, goal_id: goalId, employee_id: dir.id, kind: 'report', title: `Informe para revisar: ${goal.text.slice(0, 80)}`, detail: '' });
-  try {
-    const project = goal.project_id ? get('SELECT * FROM projects WHERE id=?', goal.project_id) : null;
-    const outDir = path.join(workspaceFor(officeId, project), 'ELIOT-entregables', `${goalId}-${slug(goal.text).slice(0, 30)}`);
-    fs.mkdirSync(outDir, { recursive: true });
-    fs.writeFileSync(path.join(outDir, '00-INFORME.md'), `# Informe: ${goal.text}\n\n${report}\n`);
-  } catch {}
+  insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text: `${report}\n\n📄 [Abrir el informe en PDF](${pdfLink(goalId)})${pdf ? '' : ' (sin Chrome/Edge se abre la versión web, que puedes guardar como PDF)'}` });
   retireTemps(officeId, goalId);
-  setEmp(dir.id, 'needs_approval', 'Tiene un informe para ti');
-  log(officeId, { goal_id: goalId, employee_id: dir.id, kind: 'report', text: `Informe final listo: ${goal.text.slice(0, 100)}` });
-  notify(officeId, { kind: 'report', title: failed ? 'Informe listo (con problemas)' : 'Informe listo', text: goal.text, employee_id: dir.id, goal_id: goalId });
+  setEmp(dir.id, 'idle');
+  log(officeId, { goal_id: goalId, employee_id: dir.id, kind: 'report', text: `Informe listo: ${goal.text.slice(0, 100)}` });
+  notify(officeId, { kind: 'report', title: failed ? 'Informe listo (con problemas)' : 'Informe listo', text: doc?.titulo || goal.text, employee_id: dir.id, goal_id: goalId });
 }
 
 // ---------- 6. Chat directo con un empleado ----------

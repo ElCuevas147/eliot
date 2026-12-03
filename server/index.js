@@ -36,6 +36,7 @@ function usageSummary(officeId) {
     month: q("AND strftime('%Y-%m',created_at)=strftime('%Y-%m','now')"),
     byEmployee: all(`SELECT e.name, u.employee_id, SUM(u.cost_usd) cost, COUNT(*) calls FROM usage u LEFT JOIN employees e ON e.id=u.employee_id WHERE u.office_id=? AND strftime('%Y-%m',u.created_at)=strftime('%Y-%m','now') GROUP BY u.employee_id ORDER BY cost DESC`, officeId),
     byProject: all(`SELECT p.name, u.project_id, SUM(u.cost_usd) cost, COUNT(*) calls FROM usage u LEFT JOIN projects p ON p.id=u.project_id WHERE u.office_id=? AND strftime('%Y-%m',u.created_at)=strftime('%Y-%m','now') GROUP BY u.project_id ORDER BY cost DESC`, officeId),
+    byGoal: all(`SELECT g.id, g.text, COALESCE(SUM(u.cost_usd),0) cost, COUNT(u.id) calls FROM goals g JOIN usage u ON u.goal_id=g.id OR u.task_id IN (SELECT id FROM tasks WHERE goal_id=g.id) WHERE g.office_id=? AND g.created_at >= date('now','-7 day') GROUP BY g.id ORDER BY cost DESC LIMIT 6`, officeId),
     byTask: all(`SELECT t.id, t.title, t.cost_usd cost, t.engine, t.model, e.name emp FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE t.office_id=? AND t.cost_usd>0 ORDER BY t.id DESC LIMIT 30`, officeId),
     days: all(`SELECT date(created_at) d, SUM(cost_usd) cost, COUNT(*) calls FROM usage WHERE office_id=? AND created_at >= date('now','-30 day') GROUP BY d ORDER BY d`, officeId),
     byPurpose: all(`SELECT COALESCE(purpose,'trabajo') purpose, COUNT(*) calls, SUM(cost_usd) cost, SUM(tokens_in+tokens_out) tokens FROM usage WHERE office_id=? AND date(created_at)>=date('now','-6 day') GROUP BY 1 ORDER BY cost DESC`, officeId),
@@ -55,7 +56,9 @@ function snapshot(officeId) {
       .map(e => ({ ...e, tools: parseJSON(e.tools, []), approval_tools: parseJSON(e.approval_tools, []) })),
     projects: all('SELECT * FROM projects WHERE office_id=? ORDER BY id', officeId),
     goals: all(`SELECT g.*, (SELECT text FROM messages m WHERE m.goal_id=g.id AND m.role='employee' ORDER BY m.id DESC LIMIT 1) AS last_reply FROM goals g WHERE office_id=? ORDER BY id DESC LIMIT 40`, officeId)
-      .map(g => ({ ...g, doc: undefined, files: [...new Set([...parseJSON(g.files, []), ...all('SELECT outputs FROM tasks WHERE goal_id=?', g.id).flatMap(t => parseJSON(t.outputs, []))])].filter(f => fs.existsSync(f)) })),
+      .map(g => ({ ...g, doc: undefined,
+        spend: get(`SELECT COALESCE(SUM(cost_usd),0) c, COUNT(*) n, GROUP_CONCAT(DISTINCT model) models FROM usage WHERE goal_id=? OR task_id IN (SELECT id FROM tasks WHERE goal_id=?)`, g.id, g.id),
+        files: [...new Set([...parseJSON(g.files, []), ...all('SELECT outputs FROM tasks WHERE goal_id=?', g.id).flatMap(t => parseJSON(t.outputs, []))])].filter(f => fs.existsSync(f)) })),
     tasks: all(`SELECT * FROM tasks WHERE office_id=? AND (status NOT IN ('done','failed','cancelled') OR id IN (SELECT id FROM tasks WHERE office_id=? ORDER BY id DESC LIMIT 80)) ORDER BY id DESC`, officeId, officeId)
       .map(t => ({ ...t, depends_on: parseJSON(t.depends_on, []), files: parseJSON(t.files, []), outputs: parseJSON(t.outputs, []), result: t.result ? t.result.slice(0, 600) : null })),
     approvals: all("SELECT * FROM approvals WHERE office_id=? AND status='pending' ORDER BY id DESC", officeId),
@@ -170,6 +173,7 @@ async function api(req, res, url) {
     } catch (e) { return send(res, 400, { error: e.message }); }
   }
   if (p === '/api/engines/refresh' && m === 'POST') { await detectAll();
+try { const cx = getSetting(0, 'codex_limits'); if (cx) Object.assign(engines.codex.limits, cx, { status: 'unknown' }); } catch {}
 try { const saved = getSetting(0, 'claude_limits'); if (saved) Object.assign(engines.claude.limits, saved, { status: saved.status === 'rejected' ? 'unknown' : saved.status }); } catch {} changed(); return send(res, 200, engineStatus); }
   if (p === '/api/open-file' && m === 'POST') {
     const b = await body(req), f = path.resolve(String(b.path || ''));
@@ -437,6 +441,19 @@ for (const s of Object.values(engineStatus)) console.log(`  ${s.available ? '✔
 try { backup('auto'); } catch (e) { console.log('  (copia de seguridad no creada: ' + e.message + ')'); }
 setInterval(() => { try { backup('auto'); } catch {} }, 24 * 3600 * 1000).unref();
 setInterval(() => detectAll().then(changed), 10 * 60 * 1000).unref();
+// Instrucciones generales: cambiar las reglas antiguas de archivos por las nuevas (sin tocar lo que el usuario escribió)
+for (const r of all("SELECT office_id, value FROM settings WHERE key='global_instructions'")) {
+  let v = parseJSON(r.value, r.value);
+  if (typeof v === 'string' && v.includes('ELIOT-entregables/')) {
+    v = v.replace(/- Documentos, informes y textos: guárdalos en ELIOT-entregables\/[^\n]*\n?/, '').replace(/- Guarda los entregables como archivos[^\n]*\n?/, '')
+      .replace(/- Termina con un resumen breve:[^\n]*/, `- Céntrate en la tarea y en entregar lo que se necesita. Sé breve y eficiente: no des pasos innecesarios.
+- NO crees archivos ni carpetas para explicar lo que haces (nada de .md de notas, resúmenes o informes): eso va en tu respuesta.
+- Crea archivos SOLO cuando la tarea pida un archivo concreto (una imagen, un SVG, una web, código, un Excel, un documento que el propietario quiere). Guárdalos en la carpeta del proyecto, en su sitio.
+- Termina con una respuesta corta: el resultado y, si los hay, los archivos creados.`);
+    setSetting(r.office_id, 'global_instructions', v);
+  }
+}
+
 // Primera vez con bandeja: recuperar avisos de lo que ya existía
 if (!get('SELECT COUNT(*) n FROM notifications').n) {
   for (const g of all("SELECT * FROM goals WHERE status IN ('done','failed') AND report IS NOT NULL ORDER BY id")) {
