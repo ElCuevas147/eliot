@@ -114,7 +114,8 @@ addColumn('employees', 'is_temp', 'INTEGER DEFAULT 0');   // 0 fijo · 1 tempora
 addColumn('employees', 'goal_id', 'INTEGER');
 addColumn('employees', 'is_head', 'INTEGER DEFAULT 0');      // jefe de departamento
 addColumn('tasks', 'parent_id', 'INTEGER');
-addColumn('goals', 'pdf', 'TEXT');                  // subtarea de un jefe de departamento
+addColumn('goals', 'pdf', 'TEXT');
+addColumn('goals', 'doc', 'TEXT');   // documento para humanos (JSON) que va en el PDF                  // subtarea de un jefe de departamento
 addColumn('tasks', 'kind', "TEXT DEFAULT 'work'");           // dept (encargo a un departamento) | work
 addColumn('tasks', 'phase', 'TEXT');                         // null | solo | consolidate
 db.exec(`CREATE TABLE IF NOT EXISTS notifications (

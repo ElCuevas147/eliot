@@ -270,7 +270,7 @@ Responde SOLO con JSON:
   if (plan.respuesta && !tasks.length) {
     update('goals', goalId, { status: 'done', plan: JSON.stringify(plan), report: plan.respuesta, finished_at: now() });
     insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text: plan.respuesta + `\n\n📄 [Abrir informe completo en PDF](${pdfLink(goalId)})` });
-    makePDF(goalId).catch(() => {});
+    ensureDoc(officeId, goalId).then(() => makePDF(goalId)).catch(() => {});
     log(officeId, { goal_id: goalId, employee_id: dir.id, kind: 'plan', text: 'ELIOT te ha respondido' });
     notify(officeId, { kind: 'reply', title: 'ELIOT te ha respondido', text: plan.respuesta, employee_id: dir.id, goal_id: goalId });
     return;
@@ -607,6 +607,49 @@ export function detectBlueprint(officeId, text, { taskId = null, goalId = null, 
   return null;
 }
 
+// ---------- 5b. Documento para humanos (lo que va en el PDF) ----------
+const docJobs = new Map();
+export function ensureDoc(officeId, goalId) {
+  const g = get('SELECT * FROM goals WHERE id=?', goalId);
+  if (!g || g.doc || !['done', 'failed'].includes(g.status)) return Promise.resolve(g?.doc || null);
+  if (docJobs.has(goalId)) return docJobs.get(goalId);
+  const job = writeDoc(officeId, goalId).finally(() => docJobs.delete(goalId));
+  docJobs.set(goalId, job);
+  return job;
+}
+async function writeDoc(officeId, goalId) {
+  const g = get('SELECT * FROM goals WHERE id=?', goalId);
+  const tasks = all('SELECT title, result, status FROM tasks WHERE goal_id=? AND parent_id IS NULL ORDER BY id', goalId);
+  const material = tasks.length
+    ? tasks.filter(t => t.result).map(t => `## ${t.title}\n${t.result.slice(0, 14000)}`).join('\n\n')
+    : (g.report || '');
+  const dir = director(officeId);
+  const res = await callAI(officeId, { emp: { ...dir, tools: '[]' }, tier: 'normal', needsTools: false, goalId,
+    system: 'Eres un editor que convierte trabajo de investigación en documentos claros, bonitos y fáciles de entender para una persona de negocio. Escribes en español natural.',
+    prompt: `El propietario pidió:
+«${g.text}»
+
+Este es el trabajo que ha hecho el equipo:
+${material.slice(0, 40000)}
+
+${tasks.length && g.report ? `Conclusión del director:\n${g.report.slice(0, 6000)}` : ''}
+
+Convierte esto en un DOCUMENTO para leer y entender, como el que entregaría una buena consultora.
+- Solo la información útil: lo que se ha investigado, descubierto, propuesto o creado. Ordénalo por temas con títulos claros (sin numerarlos).
+- NO menciones costes, modelos de IA, comandos, herramientas, archivos, carpetas, revisiones internas, intentos, ni quién del equipo hizo qué. Nada del proceso interno.
+- Explica con frases sencillas. Usa tablas en markdown cuando compares cosas, y listas cuando ayuden.
+- Si algo es una suposición o no está confirmado, dilo con naturalidad ("no consta", "aproximado").
+- Si el trabajo incluye un texto final (un email, un guion, un post…), inclúyelo completo en su propia sección.
+- No inventes nada que no esté en el material.
+
+Responde SOLO con JSON:
+{"titulo":"título corto y claro","subtitulo":"una frase que explica de qué va","en_resumen":["3 a 5 ideas clave, una frase cada una"],"secciones":[{"titulo":"","texto":"markdown"}],"recomendaciones":["..."],"siguientes_pasos":["..."],"fuentes":[{"nombre":"","url":""}]}` });
+  let doc = res.ok ? extractJSON(res.text) : null;
+  if (!doc || !Array.isArray(doc.secciones)) doc = { titulo: g.text.slice(0, 90), subtitulo: '', en_resumen: [], secciones: [{ titulo: 'Resultado', texto: g.report || material }], recomendaciones: [], siguientes_pasos: [], fuentes: [] };
+  update('goals', goalId, { doc: JSON.stringify(doc) });
+  return JSON.stringify(doc);
+}
+
 // ---------- 5. Informe final ----------
 function checkGoal(officeId, goalId) {
   if (!goalId) return;
@@ -647,6 +690,7 @@ No inventes nada que no esté en el trabajo realizado.`, goalId });
   const report = res.ok ? header + res.text : header + 'No se pudo generar el informe automático (' + res.error + '). Resultados:\n\n' + tasks.map(t => `### ${t.title} (${t.emp}, ${t.status})\n${t.result || t.error || ''}`).join('\n\n');
   const failed = tasks.some(t => t.status === 'failed');
   update('goals', goalId, { status: failed ? 'failed' : 'done', report: report + `\n\n📄 [Abrir informe completo en PDF](${pdfLink(goalId)})`, finished_at: now() });
+  await ensureDoc(officeId, goalId).catch(() => null);
   const pdf = await makePDF(goalId).catch(() => null);
   insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text: `📋 Informe listo: ${goal.text.slice(0, 80)}\n\n📄 [Abrir informe completo en PDF](${pdfLink(goalId)})${pdf ? '' : ' (no encontré Chrome/Edge para crear el PDF: se abrirá la versión web, que puedes guardar como PDF)'}` });
   insert('approvals', { office_id: officeId, goal_id: goalId, employee_id: dir.id, kind: 'report', title: `Informe para revisar: ${goal.text.slice(0, 80)}`, detail: '' });

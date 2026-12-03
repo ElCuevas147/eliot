@@ -28,6 +28,101 @@ function md(src = '') {
 const fmtDate = s => { if (!s) return ''; const d = new Date(s.includes('T') ? s : s.replace(' ', 'T') + 'Z'); return d.toLocaleString('es-ES', { dateStyle: 'medium', timeStyle: 'short' }); };
 const ST = { pending: 'En cola', delegated: 'Repartida al equipo', running: 'En marcha', reviewing: 'En revisión', done: 'Hecha', failed: 'Fallida', cancelled: 'Cancelada', awaiting_approval: 'Esperando aprobación' };
 
+// ---------- Documento para leer (lo que va en el PDF) ----------
+export function humanHTML(goalId, { forPrint = false } = {}) {
+  const g = get('SELECT * FROM goals WHERE id=?', goalId);
+  if (!g) return null;
+  const office = get('SELECT * FROM offices WHERE id=?', g.office_id);
+  const owner = office?.owner || '';
+  const date = new Date((g.finished_at || g.created_at || '').includes('T') ? (g.finished_at || g.created_at) : (g.finished_at || g.created_at || '').replace(' ', 'T') + 'Z');
+  const fecha = isNaN(date) ? '' : date.toLocaleDateString('es-ES', { day: 'numeric', month: 'long', year: 'numeric' });
+  const doc = parseJSON(g.doc, null);
+  const host = u => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return ''; } };
+  let body;
+  if (doc) {
+    body = `
+      <section class="cover">
+        <div class="kicker">${esc(office?.name || '')}${fecha ? ' · ' + esc(fecha) : ''}</div>
+        <h1>${esc(doc.titulo || g.text)}</h1>
+        ${doc.subtitulo ? `<p class="sub">${esc(doc.subtitulo)}</p>` : ''}
+        <div class="ask"><span>Lo que pediste</span>${esc(g.text)}</div>
+      </section>
+      ${(doc.en_resumen || []).length ? `<section class="summary"><h2>En resumen</h2><ul>${doc.en_resumen.map(x => `<li>${md(String(x))}</li>`).join('')}</ul></section>` : ''}
+      ${(doc.secciones || []).map(sc => `<section class="sec"><h2>${esc(sc.titulo || '')}</h2><div class="prose">${md(String(sc.texto || ''))}</div></section>`).join('')}
+      ${(doc.recomendaciones || []).length ? `<section class="sec reco"><h2>Recomendaciones</h2><ul>${doc.recomendaciones.map(x => `<li>${md(String(x))}</li>`).join('')}</ul></section>` : ''}
+      ${(doc.siguientes_pasos || []).length ? `<section class="sec next"><h2>Siguientes pasos</h2><ul>${doc.siguientes_pasos.map(x => `<li>${md(String(x))}</li>`).join('')}</ul></section>` : ''}
+      ${(doc.fuentes || []).filter(f => f && (f.url || f.nombre)).length ? `<section class="sources"><h3>Fuentes</h3><ol>${doc.fuentes.filter(f => f && (f.url || f.nombre)).map(f => `<li>${f.url ? `<a href="${esc(f.url)}">${esc(f.nombre || host(f.url))}</a> <span>${esc(host(f.url))}</span>` : esc(f.nombre)}</li>`).join('')}</ol></section>` : ''}`;
+  } else {
+    const tasks = all(`SELECT t.title, t.status, e.name FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE t.goal_id=? AND t.parent_id IS NULL ORDER BY t.id`, goalId);
+    const enCurso = !['done', 'failed', 'cancelled'].includes(g.status);
+    body = `
+      <section class="cover">
+        <div class="kicker">${esc(office?.name || '')}${fecha ? ' · ' + esc(fecha) : ''}</div>
+        <h1>${enCurso ? 'En marcha' : 'Encargo'}</h1>
+        <div class="ask"><span>Lo que pediste</span>${esc(g.text)}</div>
+      </section>
+      <section class="sec"><h2>${enCurso ? 'El equipo está trabajando en esto' : 'Resultado'}</h2>
+        ${enCurso ? `<ul class="steps">${tasks.map(t => `<li class="${t.status === 'done' ? 'ok' : ''}">${esc(t.title)}</li>`).join('')}</ul><p class="note">Cuando terminen, este documento se convertirá en el informe completo.</p>` : `<div class="prose">${md(g.report || '')}</div>`}
+      </section>`;
+  }
+  return `<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(doc?.titulo || g.text.slice(0, 60))}</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,800&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&family=Instrument+Sans:wght@500;600&display=swap" rel="stylesheet">
+<style>
+  :root { --ink: #1c2230; --soft: #5b6475; --line: #e6e8ee; --brass: #b98a1e; --brass-soft: #faf4e4; --paper: #fff; }
+  @page { size: A4; margin: 20mm 18mm 20mm; }
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; max-width: 760px; padding: 32px 28px 60px; background: var(--paper); color: var(--ink); font: 11.5pt/1.65 "Source Serif 4", Georgia, serif; }
+  .bar { position: sticky; top: 0; background: #fff; padding: 10px 0; display: flex; gap: 8px; border-bottom: 1px solid var(--line); margin-bottom: 24px; font-family: "Instrument Sans", system-ui, sans-serif; }
+  .bar a, .bar button { background: var(--brass); color: #fff; border: 0; padding: 8px 14px; border-radius: 8px; font: 600 13px "Instrument Sans", sans-serif; text-decoration: none; cursor: pointer; }
+  .bar a.alt { background: #eef0f4; color: var(--ink); }
+  .cover { padding: 8px 0 26px; border-bottom: 3px solid var(--brass); margin-bottom: 26px; }
+  .kicker { font: 600 10pt "Instrument Sans", system-ui, sans-serif; color: var(--brass); letter-spacing: .02em; }
+  h1 { font: 800 30pt/1.1 "Bricolage Grotesque", "Helvetica Neue", Arial, sans-serif; margin: 10px 0 10px; letter-spacing: -.01em; }
+  .sub { font-size: 13.5pt; color: var(--soft); margin: 0 0 18px; max-width: 62ch; }
+  .ask { font: 10.5pt/1.5 "Instrument Sans", system-ui, sans-serif; color: var(--soft); background: #f6f7fa; border-radius: 10px; padding: 10px 14px; }
+  .ask span { display: block; font-weight: 600; color: var(--ink); margin-bottom: 2px; }
+  h2 { font: 700 15pt/1.25 "Bricolage Grotesque", "Helvetica Neue", Arial, sans-serif; margin: 0 0 10px; }
+  h3 { font: 600 12pt "Bricolage Grotesque", Arial, sans-serif; margin: 16px 0 6px; }
+  .summary { background: var(--brass-soft); border-radius: 14px; padding: 18px 22px 12px; margin-bottom: 28px; break-inside: avoid; }
+  .summary ul { margin: 0; padding-left: 0; list-style: none; }
+  .summary li { position: relative; padding-left: 22px; margin-bottom: 8px; }
+  .summary li::before { content: ""; position: absolute; left: 2px; top: .6em; width: 8px; height: 8px; border-radius: 50%; background: var(--brass); }
+  .sec { margin: 0 0 26px; }
+  .sec h2 { padding-left: 12px; border-left: 4px solid var(--brass); }
+  .prose p, .prose { max-width: 70ch; }
+  .prose ul, .prose ol { padding-left: 22px; }
+  .prose li { margin-bottom: 4px; }
+  table { width: 100%; border-collapse: separate; border-spacing: 0; margin: 12px 0 16px; font: 9.5pt/1.45 "Instrument Sans", system-ui, sans-serif; border: 1px solid var(--line); border-radius: 10px; }
+  tr { break-inside: avoid; }
+  h2, h3 { break-after: avoid-page; page-break-after: avoid; }
+  th { background: var(--brass-soft); text-align: left; font-weight: 600; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  td { padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr:last-child td { border-bottom: 0; }
+  tr:nth-child(even) td { background: #fbfbfd; }
+  a { color: #8a6612; }
+  code { font-size: 9.5pt; background: #f3f4f7; padding: 1px 4px; border-radius: 4px; }
+  pre { white-space: pre-wrap; background: #f6f7fa; padding: 12px 14px; border-radius: 10px; font: 10pt/1.55 "Source Serif 4", Georgia, serif; }
+  .reco ul, .next ul, .steps { list-style: none; padding: 0; margin: 0; }
+  .reco li { padding: 10px 14px 10px 40px; border: 1px solid var(--line); border-radius: 10px; margin-bottom: 8px; position: relative; break-inside: avoid; }
+  .reco li::before { content: "✓"; position: absolute; left: 14px; top: 9px; color: var(--brass); font: 700 12pt "Instrument Sans", sans-serif; }
+  .next li, .steps li { padding: 6px 0 6px 30px; position: relative; border-bottom: 1px dashed var(--line); }
+  .next li::before, .steps li::before { content: ""; position: absolute; left: 2px; top: 11px; width: 13px; height: 13px; border: 1.5px solid var(--brass); border-radius: 3px; }
+  .steps li.ok::before { background: var(--brass); }
+  .note { color: var(--soft); font-style: italic; }
+  .sources { margin-top: 34px; padding-top: 14px; border-top: 1px solid var(--line); font: 9pt/1.5 "Instrument Sans", system-ui, sans-serif; color: var(--soft); }
+  .sources ol { padding-left: 18px; } .sources span { color: #9aa1af; margin-left: 4px; }
+  footer { margin-top: 36px; font: 9pt "Instrument Sans", sans-serif; color: #9aa1af; display: flex; justify-content: space-between; }
+  footer b { font: 800 10pt "Bricolage Grotesque", Arial, sans-serif; color: var(--brass); letter-spacing: .04em; }
+  @media print { body { padding: 0; max-width: none; } .bar { display: none; } }
+</style></head><body>
+${forPrint ? '' : `<div class="bar"><a href="/informe/${goalId}.pdf">Descargar PDF</a><a class="alt" href="/informe/${goalId}/detalle">Ver detalle técnico</a></div>`}
+${body}
+<footer><span>Preparado por <b>ELIOT</b>${owner ? ' para ' + esc(owner) : ''}</span><span>${esc(fecha)}</span></footer>
+</body></html>`;
+}
+
+// ---------- Detalle técnico (solo en la web, no en el PDF) ----------
 export function reportHTML(goalId, { forPrint = false } = {}) {
   const g = get('SELECT * FROM goals WHERE id=?', goalId);
   if (!g) return null;
@@ -52,7 +147,7 @@ export function reportHTML(goalId, { forPrint = false } = {}) {
       ${tasks.filter(c => c.parent_id === t.id).map(c => taskBlock(c, true)).join('')}
     </div>`;
   return `<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Informe ${goalId} · ${esc(office?.name)}</title>
+<title>Detalle técnico ${goalId} · ${esc(office?.name)}</title>
 <style>
   @page { size: A4; margin: 16mm 14mm; }
   body { font: 13px/1.55 -apple-system, "Segoe UI", Inter, Arial, sans-serif; color: #111827; max-width: 900px; margin: 0 auto; padding: 24px; background: #fff; }
@@ -76,7 +171,7 @@ export function reportHTML(goalId, { forPrint = false } = {}) {
   .bar { position: sticky; top: 0; background: #fff; padding: 8px 0; display: flex; gap: 8px; } .bar a, .bar button { background: #e8c547; color: #1a1405; border: 0; padding: 8px 14px; border-radius: 8px; font-weight: 600; text-decoration: none; cursor: pointer; font-size: 13px; }
   @media print { .bar { display: none; } body { padding: 0; } details summary { display: none; } }
 </style></head><body>
-${forPrint ? '' : `<div class="bar"><a href="/informe/${goalId}.pdf">📄 Descargar PDF</a><button onclick="print()">🖨️ Imprimir</button></div>`}
+${forPrint ? '' : `<div class="bar"><a href="/informe/${goalId}">Volver al documento</a><button onclick="print()">Imprimir</button></div>`}
 <header><div><div class="logo">ELIOT</div><h1>Informe del encargo nº ${goalId}</h1><div class="muted">${esc(office?.name)}${project ? ' · 📁 ' + esc(project.name) : ''}</div></div>
 <div class="muted" style="text-align:right">${fmtDate(g.created_at)}${g.finished_at ? '<br>Terminado: ' + fmtDate(g.finished_at) : ''}</div></header>
 <div class="grid">
@@ -111,7 +206,7 @@ const pending = new Map();
 export function makePDF(goalId) {
   if (pending.has(goalId)) return pending.get(goalId);
   const job = new Promise(resolve => {
-    const html = reportHTML(goalId, { forPrint: true });
+    const html = humanHTML(goalId, { forPrint: true });
     const browser = findBrowser();
     if (!html || !browser) return resolve(null);
     const g = get('SELECT office_id FROM goals WHERE id=?', goalId);
@@ -119,7 +214,7 @@ export function makePDF(goalId) {
     const out = path.join(REPORTS_DIR, `informe-${goalId}.pdf`);
     fs.writeFileSync(htmlFile, html);
     const prof = fs.mkdtempSync(path.join(os.tmpdir(), 'eliot-pdf-'));
-    execFile(browser, ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', `--user-data-dir=${prof}`, '--no-pdf-header-footer', `--print-to-pdf=${out}`, 'file://' + htmlFile.replace(/\\/g, '/')],
+    execFile(browser, ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', `--user-data-dir=${prof}`, '--no-pdf-header-footer', '--virtual-time-budget=4000', `--print-to-pdf=${out}`, 'file://' + htmlFile.replace(/\\/g, '/')],
       { timeout: 60000 }, () => {
         fs.rmSync(prof, { recursive: true, force: true });
         if (!fs.existsSync(out)) return resolve(null);
