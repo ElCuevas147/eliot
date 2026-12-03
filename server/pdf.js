@@ -25,6 +25,10 @@ function md(src = '') {
   h = h.replace(/^(?:\s*\d+\. .*(?:\n|$))+/gm, m => '<ol>' + m.trim().split('\n').map(l => `<li>${l.replace(/^\s*\d+\. /, '')}</li>`).join('') + '</ol>');
   return h.replace(/\n{2,}/g, '<br><br>').replace(/(?<!>)\n(?!<)/g, '<br>');
 }
+function goalFiles(goalId) {
+  const g = get('SELECT files FROM goals WHERE id=?', goalId);
+  return [...new Set([...parseJSON(g?.files, []), ...all('SELECT outputs FROM tasks WHERE goal_id=?', goalId).flatMap(t => parseJSON(t.outputs, []))])].filter(f => fs.existsSync(f));
+}
 const fmtDate = s => { if (!s) return ''; const d = new Date(s.includes('T') ? s : s.replace(' ', 'T') + 'Z'); return d.toLocaleString('es-ES', { dateStyle: 'medium', timeStyle: 'short' }); };
 const ST = { pending: 'En cola', delegated: 'Repartida al equipo', running: 'En marcha', reviewing: 'En revisión', done: 'Hecha', failed: 'Fallida', cancelled: 'Cancelada', awaiting_approval: 'Esperando aprobación' };
 
@@ -51,6 +55,7 @@ export function humanHTML(goalId, { forPrint = false } = {}) {
       ${(doc.secciones || []).map(sc => `<section class="sec"><h2>${esc(sc.titulo || '')}</h2><div class="prose">${md(String(sc.texto || ''))}</div></section>`).join('')}
       ${(doc.recomendaciones || []).length ? `<section class="sec reco"><h2>Recomendaciones</h2><ul>${doc.recomendaciones.map(x => `<li>${md(String(x))}</li>`).join('')}</ul></section>` : ''}
       ${(doc.siguientes_pasos || []).length ? `<section class="sec next"><h2>Siguientes pasos</h2><ul>${doc.siguientes_pasos.map(x => `<li>${md(String(x))}</li>`).join('')}</ul></section>` : ''}
+      ${goalFiles(goalId).length ? `<section class="sec"><h2>Archivos creados</h2><ul class="files">${goalFiles(goalId).map(f => `<li><a href="${baseUrl()}/archivo?path=${encodeURIComponent(f)}">${esc(path.basename(f))}</a> <span>${esc(path.dirname(f).replace(os.homedir(), '~'))}</span></li>`).join('')}</ul></section>` : ''}
       ${(doc.fuentes || []).filter(f => f && (f.url || f.nombre)).length ? `<section class="sources"><h3>Fuentes</h3><ol>${doc.fuentes.filter(f => f && (f.url || f.nombre)).map(f => `<li>${f.url ? `<a href="${esc(f.url)}">${esc(f.nombre || host(f.url))}</a> <span>${esc(host(f.url))}</span>` : esc(f.nombre)}</li>`).join('')}</ol></section>` : ''}`;
   } else {
     const tasks = all(`SELECT t.title, t.status, e.name FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE t.goal_id=? AND t.parent_id IS NULL ORDER BY t.id`, goalId);
@@ -110,6 +115,7 @@ export function humanHTML(goalId, { forPrint = false } = {}) {
   .next li::before, .steps li::before { content: ""; position: absolute; left: 2px; top: 11px; width: 13px; height: 13px; border: 1.5px solid var(--brass); border-radius: 3px; }
   .steps li.ok::before { background: var(--brass); }
   .note { color: var(--soft); font-style: italic; }
+  .files { list-style: none; padding: 0; font: 10pt/1.6 "Instrument Sans", system-ui, sans-serif; } .files li { padding: 5px 0; border-bottom: 1px dashed var(--line); } .files span { color: #9aa1af; margin-left: 6px; font-size: 9pt; }
   .sources { margin-top: 34px; padding-top: 14px; border-top: 1px solid var(--line); font: 9pt/1.5 "Instrument Sans", system-ui, sans-serif; color: var(--soft); }
   .sources ol { padding-left: 18px; } .sources span { color: #9aa1af; margin-left: 4px; }
   footer { margin-top: 36px; font: 9pt "Instrument Sans", sans-serif; color: #9aa1af; display: flex; justify-content: space-between; }

@@ -141,7 +141,10 @@ addColumn('employees', 'is_head', 'INTEGER DEFAULT 0');      // jefe de departam
 addColumn('tasks', 'parent_id', 'INTEGER');
 addColumn('goals', 'pdf', 'TEXT');
 addColumn('goals', 'doc', 'TEXT');
-addColumn('usage', 'purpose', 'TEXT');   // para qué se usó: plan, reparto, trabajo, revision, informe, documento, chat   // documento para humanos (JSON) que va en el PDF                  // subtarea de un jefe de departamento
+addColumn('usage', 'purpose', 'TEXT');
+addColumn('tasks', 'outputs', "TEXT DEFAULT '[]'");   // archivos creados o modificados por el empleado
+addColumn('goals', 'files', "TEXT DEFAULT '[]'");    // archivos creados por ELIOT al responder
+addColumn('messages', 'files', "TEXT DEFAULT '[]'"); // archivos creados en un chat directo   // para qué se usó: plan, reparto, trabajo, revision, informe, documento, chat   // documento para humanos (JSON) que va en el PDF                  // subtarea de un jefe de departamento
 addColumn('tasks', 'kind', "TEXT DEFAULT 'work'");           // dept (encargo a un departamento) | work
 addColumn('tasks', 'phase', 'TEXT');                         // null | solo | consolidate
 db.exec(`CREATE TABLE IF NOT EXISTS notifications (

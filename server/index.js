@@ -14,7 +14,7 @@ import { reportHTML, humanHTML, makePDF } from './pdf.js';
 
 const PORT = Number(process.env.ELIOT_PORT || 4700);
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml', '.json': 'application/json', '.ico': 'image/x-icon', '.woff2': 'font/woff2' };
+const MIME = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.pdf': 'application/pdf', '.txt': 'text/plain; charset=utf-8', '.md': 'text/plain; charset=utf-8', '.csv': 'text/plain; charset=utf-8', '.mp4': 'video/mp4', '.webm': 'video/webm', '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.htm': 'text/html; charset=utf-8', '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml', '.json': 'application/json', '.ico': 'image/x-icon', '.woff2': 'font/woff2' };
 
 // ---------- copias de seguridad ----------
 export function backup(label = 'auto') {
@@ -54,9 +54,10 @@ function snapshot(officeId) {
     employees: all('SELECT * FROM employees WHERE office_id=? ORDER BY is_director DESC, department_id, id', officeId)
       .map(e => ({ ...e, tools: parseJSON(e.tools, []), approval_tools: parseJSON(e.approval_tools, []) })),
     projects: all('SELECT * FROM projects WHERE office_id=? ORDER BY id', officeId),
-    goals: all(`SELECT g.*, (SELECT text FROM messages m WHERE m.goal_id=g.id AND m.role='employee' ORDER BY m.id DESC LIMIT 1) AS last_reply FROM goals g WHERE office_id=? ORDER BY id DESC LIMIT 40`, officeId),
+    goals: all(`SELECT g.*, (SELECT text FROM messages m WHERE m.goal_id=g.id AND m.role='employee' ORDER BY m.id DESC LIMIT 1) AS last_reply FROM goals g WHERE office_id=? ORDER BY id DESC LIMIT 40`, officeId)
+      .map(g => ({ ...g, doc: undefined, files: [...new Set([...parseJSON(g.files, []), ...all('SELECT outputs FROM tasks WHERE goal_id=?', g.id).flatMap(t => parseJSON(t.outputs, []))])].filter(f => fs.existsSync(f)) })),
     tasks: all(`SELECT * FROM tasks WHERE office_id=? AND (status NOT IN ('done','failed','cancelled') OR id IN (SELECT id FROM tasks WHERE office_id=? ORDER BY id DESC LIMIT 80)) ORDER BY id DESC`, officeId, officeId)
-      .map(t => ({ ...t, depends_on: parseJSON(t.depends_on, []), files: parseJSON(t.files, []), result: t.result ? t.result.slice(0, 600) : null })),
+      .map(t => ({ ...t, depends_on: parseJSON(t.depends_on, []), files: parseJSON(t.files, []), outputs: parseJSON(t.outputs, []), result: t.result ? t.result.slice(0, 600) : null })),
     approvals: all("SELECT * FROM approvals WHERE office_id=? AND status='pending' ORDER BY id DESC", officeId),
     activity: all('SELECT * FROM activity WHERE office_id=? ORDER BY id DESC LIMIT 120', officeId),
     automations: all('SELECT * FROM automations WHERE office_id=? ORDER BY id', officeId),
@@ -170,6 +171,16 @@ async function api(req, res, url) {
   }
   if (p === '/api/engines/refresh' && m === 'POST') { await detectAll();
 try { const saved = getSetting(0, 'claude_limits'); if (saved) Object.assign(engines.claude.limits, saved, { status: saved.status === 'rejected' ? 'unknown' : saved.status }); } catch {} changed(); return send(res, 200, engineStatus); }
+  if (p === '/api/open-file' && m === 'POST') {
+    const b = await body(req), f = path.resolve(String(b.path || ''));
+    if (!f.startsWith(os.homedir()) || !fs.existsSync(f)) return send(res, 404, { error: 'Ese archivo ya no existe' });
+    const q = x => `"${x.replace(/"/g, '')}"`;
+    const cmd = b.reveal
+      ? (process.platform === 'win32' ? `explorer /select,${q(f)}` : process.platform === 'darwin' ? `open -R ${q(f)}` : `xdg-open ${q(path.dirname(f))}`)
+      : (process.platform === 'win32' ? `start "" ${q(f)}` : process.platform === 'darwin' ? `open ${q(f)}` : `xdg-open ${q(f)}`);
+    exec(cmd);
+    return send(res, 200, { ok: true });
+  }
   if (p === '/api/open-folder' && m === 'POST') { const b = await body(req); if (b.path && fs.existsSync(b.path)) openFolder(b.path); return send(res, 200, { ok: true }); }
   if (p === '/api/file') {
     const f = url.searchParams.get('path');
@@ -252,7 +263,7 @@ try { const saved = getSetting(0, 'claude_limits'); if (saved) Object.assign(eng
     if (!emp) return send(res, 404, { error: 'Empleado no encontrado' });
     if (!seg[2] && m === 'GET') {
       return send(res, 200, { ...emp, tools: parseJSON(emp.tools, []), approval_tools: parseJSON(emp.approval_tools, []),
-        messages: all('SELECT * FROM messages WHERE employee_id=? AND goal_id IS NULL ORDER BY id DESC LIMIT 60', id).reverse(),
+        messages: all('SELECT * FROM messages WHERE employee_id=? AND goal_id IS NULL ORDER BY id DESC LIMIT 60', id).reverse().map(m => ({ ...m, files: parseJSON(m.files, []).filter(f => fs.existsSync(f)) })),
         tasks: all('SELECT id, title, status, engine, model, cost_usd, created_at, finished_at, error, review, goal_id FROM tasks WHERE employee_id=? ORDER BY id DESC LIMIT 50', id),
         knowledge: all('SELECT * FROM knowledge WHERE employee_id=? ORDER BY id DESC', id),
         changes: all("SELECT * FROM changes WHERE entity='employee' AND entity_id=? ORDER BY id DESC LIMIT 50", id),
@@ -308,7 +319,8 @@ try { const saved = getSetting(0, 'claude_limits'); if (saved) Object.assign(eng
     const g = own('goals', id);
     if (!g) return send(res, 404, { error: 'Encargo no encontrado' });
     if (!seg[2]) return send(res, 200, { ...g, plan: parseJSON(g.plan, null),
-      tasks: all('SELECT t.*, e.name emp FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE t.goal_id=? ORDER BY t.id', id).map(t => ({ ...t, files: parseJSON(t.files, []), depends_on: parseJSON(t.depends_on, []) })),
+      tasks: all('SELECT t.*, e.name emp FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE t.goal_id=? ORDER BY t.id', id).map(t => ({ ...t, files: parseJSON(t.files, []), outputs: parseJSON(t.outputs, []).filter(f => fs.existsSync(f)), depends_on: parseJSON(t.depends_on, []) })),
+      goalFiles: parseJSON(g.files, []).filter(f => fs.existsSync(f)),
       messages: all('SELECT * FROM messages WHERE goal_id=? ORDER BY id', id) });
     if (seg[2] === 'answer' && m === 'POST') { const b = await body(req); work.answerGoal(officeId, id, b.text); return send(res, 200, { ok: true }); }
     if (seg[2] === 'cancel' && m === 'POST') { work.cancelGoal(officeId, id); return send(res, 200, { ok: true }); }
@@ -325,7 +337,7 @@ try { const saved = getSetting(0, 'claude_limits'); if (saved) Object.assign(eng
     }
     const t = own('tasks', id);
     if (!t) return send(res, 404, { error: 'Tarea no encontrada' });
-    if (!seg[2]) return send(res, 200, { ...t, files: parseJSON(t.files, []), depends_on: parseJSON(t.depends_on, []) });
+    if (!seg[2]) return send(res, 200, { ...t, files: parseJSON(t.files, []), outputs: parseJSON(t.outputs, []).filter(f => fs.existsSync(f)), depends_on: parseJSON(t.depends_on, []) });
     if (seg[2] === 'cancel') { work.cancelTask(officeId, id); return send(res, 200, { ok: true }); }
     if (seg[2] === 'retry') { work.retryTask(officeId, id); return send(res, 200, { ok: true }); }
   }
@@ -379,6 +391,14 @@ const server = http.createServer(async (req, res) => {
   if (req.method !== 'GET' && req.headers.origin && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.origin)) { res.writeHead(403); return res.end('Origen no permitido'); }
   try {
     if (url.pathname.startsWith('/api/')) return await api(req, res, url);
+    if (url.pathname === '/archivo') {
+      const f = path.resolve(url.searchParams.get('path') || '');
+      if (!f.startsWith(os.homedir()) || !fs.existsSync(f) || !fs.statSync(f).isFile()) { res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' }); return res.end('Ese archivo ya no existe'); }
+      const ext = path.extname(f).toLowerCase();
+      const type = ext === '.svg' ? 'image/svg+xml' : MIME[ext] || 'application/octet-stream';
+      res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store', 'content-disposition': `${type === 'application/octet-stream' ? 'attachment' : 'inline'}; filename="${encodeURIComponent(path.basename(f))}"`, 'x-content-type-options': 'nosniff' });
+      return fs.createReadStream(f).pipe(res);
+    }
     const det = url.pathname.match(/^\/informe\/(\d+)\/detalle$/);
     if (det) { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }); return res.end(reportHTML(Number(det[1])) || 'No encontrado'); }
     const inf = url.pathname.match(/^\/informe\/(\d+)(\.pdf)?$/);

@@ -87,7 +87,7 @@ export function run(opts) {
       else if (ev.type === 'assistant' && ev.message?.content) {
         for (const c of ev.message.content) {
           if (c.type === 'text' && c.text) { lastText = c.text; opts.onEvent?.({ kind: 'text', text: c.text }); }
-          if (c.type === 'tool_use') opts.onEvent?.({ kind: 'tool', name: c.name, detail: summarize(c.input) });
+          if (c.type === 'tool_use') opts.onEvent?.({ kind: 'tool', name: c.name, detail: summarize(c.input), path: c.input?.file_path || c.input?.notebook_path || null });
           if (c.type === 'thinking') opts.onEvent?.({ kind: 'thinking' });
         }
       } else if (ev.type === 'rate_limit_event' && ev.rate_limit_info) {

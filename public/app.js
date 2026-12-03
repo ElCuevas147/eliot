@@ -253,7 +253,7 @@ const LIVE = {
       return;
     }
     const nearBottom = L.scrollHeight - L.scrollTop - L.clientHeight < 80;
-    const prev = L.dataset.sig, sig = S.goals.map(g => g.id + g.status + (g.last_reply || '').length).join('|');
+    const prev = L.dataset.sig, sig = S.goals.map(g => g.id + g.status + (g.last_reply || '').length + ':' + (g.files || []).length).join('|');
     if (prev === sig) return;
     L.dataset.sig = sig;
     L.innerHTML = [...S.goals].reverse().map(g => {
@@ -265,6 +265,7 @@ const LIVE = {
       <div class="bubble eliot ${g.status === 'needs_info' ? 'ask' : ''}">
         <div class="who">ELIOT <span class="badge s-${g.status}">${GOAL_ST[g.status] || g.status}</span>${ts.length ? `<span>${done} de ${ts.length} tareas</span>` : ''}</div>
         <div class="md">${reply}</div>
+        ${fileChips(g.files, 'Archivos creados')}
         ${ts.length && g.status === 'running' ? `<div class="progress"><i style="width:${Math.round(done / ts.length * 100)}%"></i></div>` : ''}
         ${g.status === 'needs_info' ? `<div class="row" style="margin-top:8px"><input type="text" class="grow" id="ans${g.id}" placeholder="Responde a ELIOT"><button class="btn primary sm" data-action="answer-goal" data-id="${g.id}">Responder</button></div>` : ''}
         <div class="acts">
@@ -512,7 +513,7 @@ async function loadDrawer(full) {
         <div class="small faint" style="margin-top:6px">Hablar directamente usa la IA que le toque según su nivel (${TIER[d.tier] || d.tier}). Para trabajos de varios pasos, mejor encárgaselo a ELIOT o dale una tarea.</div></div>`;
     }
     const busy = ['thinking', 'working'].includes(S.employees.find(e => e.id === d.id)?.status) && d.messages.at(-1)?.role === 'owner';
-    $('#chatLog').innerHTML = (d.messages.length ? d.messages.map(m => `<div class="msg ${m.role}"><div class="who">${m.role === 'owner' ? 'Tú' : esc(d.name)} · ${hhmm(m.created_at)}</div><div class="md">${md(m.text)}</div></div>`).join('')
+    $('#chatLog').innerHTML = (d.messages.length ? d.messages.map(m => `<div class="msg ${m.role}"><div class="who">${m.role === 'owner' ? 'Tú' : esc(d.name)} · ${hhmm(m.created_at)}</div><div class="md">${md(m.text)}</div>${fileChips(m.files, 'Archivos')}</div>`).join('')
       : `<div class="empty">Saluda a ${esc(d.name)}. ${esc(d.functions || '')}</div>`) + (busy ? `<div class="typing">${esc(d.name)} está escribiendo…</div>` : '');
     B.scrollTop = B.scrollHeight;
   } else if (drawerTab === 'work') {
@@ -565,7 +566,8 @@ async function viewGoal(id) {
       ${t.review ? `<div class="small" style="margin-top:6px">🔍 ${esc(t.review)}</div>` : ''}
       ${t.error ? `<div class="small k-error">${esc(t.error)}</div>` : ''}
       ${t.result ? `<details style="margin-top:6px"><summary class="small">Ver entregable</summary><div class="md" style="margin-top:6px">${md(t.result)}</div></details>` : ''}
-      ${t.files.map(f => `<div class="small faint">📄 ${esc(f)}</div>`).join('')}</div>`).join('')}
+      ${fileChips(t.outputs, 'Archivos de esta tarea')}</div>`).join('')}
+    ${fileChips([...new Set([...(g.goalFiles || []), ...g.tasks.flatMap(t => t.outputs || [])])], 'Archivos creados en este encargo')}
     ${g.tasks[0]?.files?.[0] ? `<button class="btn" data-action="open-path" data-path="${esc(g.tasks[0].files[0].replace(/[\\/][^\\/]+$/, ''))}">📂 Abrir carpeta de entregables</button>` : ''}`, true);
 }
 async function viewTask(id) {
@@ -576,7 +578,7 @@ async function viewTask(id) {
     ${t.review ? `<h2>Revisión</h2><div class="card">${esc(t.review)}</div>` : ''}
     ${t.error ? `<h2>Error</h2><div class="card k-error">${esc(t.error)}</div>` : ''}
     ${t.result ? `<h2>Resultado</h2><div class="md card">${md(t.result)}</div>` : ''}
-    ${t.files.map(f => `<div class="small faint">📄 ${esc(f)}</div>`).join('')}`, true);
+    ${fileChips(t.outputs, 'Archivos creados')}`, true);
 }
 
 function taskForm(empId = '') {
@@ -701,6 +703,21 @@ async function importOfficeFile(file, owner) {
   } catch (e) { toast(esc(e.message), true); }
 }
 
+// ---------- archivos creados ----------
+const IMG = /\.(png|jpe?g|gif|webp|svg|ico)$/i, VIEW = /\.(png|jpe?g|gif|webp|svg|ico|pdf|html?|txt|md|csv|mp4|webm|mp3|wav)$/i;
+const FICON = f => /\.(png|jpe?g|gif|webp|ico)$/i.test(f) ? '🖼️' : /\.svg$/i.test(f) ? '🎨' : /\.pdf$/i.test(f) ? '📄' : /\.html?$/i.test(f) ? '🌐' : /\.(xlsx?|csv|ods)$/i.test(f) ? '📊' : /\.(docx?|odt|md|txt)$/i.test(f) ? '📝' : /\.(mp4|mov|webm)$/i.test(f) ? '🎬' : /\.(mp3|wav|m4a)$/i.test(f) ? '🎵' : '📁';
+const fileUrl = f => '/archivo?path=' + encodeURIComponent(f);
+function fileChips(files = [], title = 'Archivos') {
+  files = (files || []).filter(Boolean);
+  if (!files.length) return '';
+  const imgs = files.filter(f => IMG.test(f));
+  return `<div class="files-box"><div class="files-h">${esc(title)} <span>${files.length}</span></div>
+    ${imgs.length ? `<div class="thumbs">${imgs.slice(0, 8).map(f => `<a href="${fileUrl(f)}" target="_blank" rel="noopener" title="${esc(f)}"><img src="${fileUrl(f)}" alt="${esc(f.split(/[\\/]/).pop())}" loading="lazy"></a>`).join('')}</div>` : ''}
+    ${files.map(f => { const name = f.split(/[\\/]/).pop(); return `<div class="file-row"><span class="fi">${FICON(f)}</span><span class="fn" title="${esc(f)}">${esc(name)}</span>
+      ${VIEW.test(f) ? `<a class="btn sm" href="${fileUrl(f)}" target="_blank" rel="noopener">Abrir</a>` : `<button class="btn sm" data-action="open-file" data-path="${esc(f)}">Abrir</button>`}
+      <button class="btn sm ghost" data-action="reveal-file" data-path="${esc(f)}" title="Abrir la carpeta que lo contiene">Carpeta</button></div>`; }).join('')}</div>`;
+}
+
 // ---------- bandeja de avisos (todas las oficinas, guardada) ----------
 const NICON = { done: '✅', chat: '💬', reply: '👔', report: '📋', plan: '🗂️', approval: '🔴', question: '❓', error: '⚠️', blueprint: '🏢', info: '🔔' };
 let NOTIFS = { list: [], unread: [] }, notifFilter = 'all';
@@ -741,6 +758,8 @@ function openTarget(t) {
 }
 
 const ACTIONS = {
+  'open-file': async el => { try { await post('open-file', { path: el.dataset.path }); toast('Abriendo ' + esc(el.dataset.path.split(/[\\/]/).pop())); } catch (e) { toast(esc(e.message), true); } },
+  'reveal-file': async el => { try { await post('open-file', { path: el.dataset.path, reveal: true }); } catch (e) { toast(esc(e.message), true); } },
   'restore-list': async () => {
     const list = await api('backups');
     const wasLocked = $('#modal').dataset.locked;

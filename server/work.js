@@ -77,6 +77,21 @@ function systemFor(officeId, emp, project) {
 }
 
 // Ejecuta una llamada a una IA eligiendo motor/modelo y registrando el gasto real.
+// ---------- archivos que crea el equipo ----------
+const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit']);
+const FILE_EXT = 'png|jpe?g|gif|webp|svg|ico|pdf|html?|css|js|ts|json|csv|xlsx?|docx?|pptx?|odt|ods|mp4|mov|webm|mp3|wav|m4a|txt|md|zip|ai|psd|eps';
+function resolveHome(p) { return p.startsWith('~/') || p.startsWith('~\\') ? path.join(os.homedir(), p.slice(2)) : p; }
+export function extractPaths(text, cwd) {
+  if (!text) return [];
+  const out = new Set();
+  const abs = new RegExp(String.raw`(?:[A-Za-z]:\\|/|~/)[^\s\`'"<>()|*?\]\[]+\.(?:${FILE_EXT})\b`, 'gi');
+  const rel = new RegExp(String.raw`(?<![\w/\\:.-])(?:\.{0,2}/)?[\w\-áéíóúñÁÉÍÓÚÑ ]*?[\w\-/\\áéíóúñ]+\.(?:${FILE_EXT})\b`, 'gi');
+  for (const m of text.match(abs) || []) out.add(resolveHome(m));
+  if (cwd) for (const m of text.match(rel) || []) { const t = m.trim(); if (t && !t.startsWith('http')) out.add(path.resolve(cwd, t)); }
+  return [...out].filter(f => { try { return fs.statSync(f).isFile(); } catch { return false; } }).slice(0, 40);
+}
+function mergeFiles(...lists) { return [...new Set(lists.flat().filter(Boolean))].slice(0, 60); }
+
 // Modo ahorro: baja el nivel de las tareas de organización (planificar, repartir, revisar, redactar) y, en ahorro máximo, todo lo no crítico.
 const DOWN = { critical: 'normal', normal: 'low', low: 'low' };
 function savingTier(officeId, tier, purpose) {
@@ -97,12 +112,15 @@ async function callAI(officeId, { emp, tier, needsTools, prompt, system, cwd, ta
     if (emp?.id) emit('employee_model', { id: emp.id, engine: pick.engine, model: pick.model || 'por defecto', purpose });
     const t = toolsFor(emp || { tools: '[]' });
     const timeoutMs = getSetting(officeId, 'task_timeout_min', 20) * 60000;
+    const touched = new Set(), userOnEvent = onEvent;
+    onEvent = ev => { if (ev.kind === 'tool' && WRITE_TOOLS.has(ev.name) && ev.path) touched.add(resolveHome(ev.path)); userOnEvent?.(ev); };
     const res = await engines[pick.engine].run({
       prompt, system, model: pick.model, cwd, signal, onEvent, timeoutMs,
       tools: needsTools ? t.tools : [], allow: needsTools ? t.allow : [], deny: t.deny,
       resume: pick.engine === 'claude' ? resume : null, addDirs: [...(addDirs || []), ...(needsTools && t.keys.includes('sistema') ? [os.homedir()] : [])],
     });
     res.engine = pick.engine; res.model = res.model || pick.model || 'por defecto'; res.reason = pick.reason;
+    res.files = mergeFiles([...touched].filter(f => { try { return fs.statSync(f).isFile(); } catch { return false; } }), extractPaths(res.text, cwd));
     if (res.tokens_in || res.tokens_out || res.cost_usd) {
       insert('usage', { office_id: officeId, employee_id: emp?.id ?? null, task_id: task?.id ?? null, project_id: projectId ?? task?.project_id ?? null,
         engine: pick.engine, model: res.model, billing: res.billing || 'subscription', cost_usd: res.cost_usd || 0, purpose,
@@ -280,7 +298,7 @@ Responde SOLO con JSON:
   const updated = applyEmployeeUpdates(officeId, goalId, plan.actualizar_empleados, staff);
   if (updated.length) plan.respuesta = `${plan.respuesta || ''}\n\n✅ He actualizado la ficha de: ${updated.join(', ')}.`.trim();
   if (plan.respuesta && !tasks.length) {
-    update('goals', goalId, { status: 'done', plan: JSON.stringify(plan), report: plan.respuesta, finished_at: now() });
+    update('goals', goalId, { status: 'done', plan: JSON.stringify(plan), report: plan.respuesta, finished_at: now(), files: mergeFiles(res.files || [], extractPaths(plan.respuesta, cwd)) });
     insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text: plan.respuesta + `\n\n📄 [Abrir informe completo en PDF](${pdfLink(goalId)})` });
     ensureDoc(officeId, goalId).then(() => makePDF(goalId)).catch(() => {});
     log(officeId, { goal_id: goalId, employee_id: dir.id, kind: 'plan', text: 'ELIOT te ha respondido' });
@@ -489,7 +507,7 @@ async function runTask(officeId, taskId) {
     files.push(f);
   } catch (e) { log(officeId, { task_id: taskId, kind: 'warning', text: 'No se pudo guardar el archivo: ' + e.message }); }
 
-  update('tasks', taskId, { status: 'reviewing', result: res.text, files });
+  update('tasks', taskId, { status: 'reviewing', result: res.text, files, outputs: mergeFiles(parseJSON(t.outputs, []), res.files || []) });
   setEmp(emp.id, 'idle');
   log(officeId, { employee_id: emp.id, task_id: taskId, kind: 'done', text: `${emp.name} entrega "${t.title}" (${res.reason})` });
   await reviewTask(officeId, taskId);
@@ -739,7 +757,7 @@ export async function chat(officeId, employeeId, text, projectId = null) {
       onEvent: ev => { if (ev.kind === 'tool') setEmp(employeeId, 'working', `${ev.name}${ev.detail ? ': ' + ev.detail : ''}`); } });
     if (res.session_id && res.engine === 'claude') update('employees', employeeId, { session_id: res.session_id });
     const reply = res.ok ? res.text : `⚠️ No he podido responder: ${res.error}`;
-    insert('messages', { office_id: officeId, employee_id: employeeId, role: 'employee', text: reply });
+    insert('messages', { office_id: officeId, employee_id: employeeId, role: 'employee', text: reply, files: res.files || [] });
     if (res.ok) detectBlueprint(officeId, reply, { employeeId });
     notify(officeId, { kind: res.ok ? 'chat' : 'error', title: res.ok ? `${emp.name} te ha respondido` : `${emp.name} no pudo responderte`, text: reply, employee_id: employeeId });
     if (!res.ok && emp.session_id) update('employees', employeeId, { session_id: null });
