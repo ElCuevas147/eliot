@@ -77,13 +77,24 @@ function systemFor(officeId, emp, project) {
 }
 
 // Ejecuta una llamada a una IA eligiendo motor/modelo y registrando el gasto real.
-async function callAI(officeId, { emp, tier, needsTools, prompt, system, cwd, task, goalId, projectId, signal, onEvent, resume, addDirs }) {
+// Modo ahorro: baja el nivel de las tareas de organización (planificar, repartir, revisar, redactar) y, en ahorro máximo, todo lo no crítico.
+const DOWN = { critical: 'normal', normal: 'low', low: 'low' };
+function savingTier(officeId, tier, purpose) {
+  const mode = getSetting(officeId, 'saving', 'normal');
+  if (mode === 'ahorro' && ['plan', 'reparto', 'revision', 'documento', 'informe'].includes(purpose) && tier === 'normal') return 'low';
+  if (mode === 'maximo' && tier !== 'critical') return 'low';
+  return tier;
+}
+async function callAI(officeId, { emp, tier, needsTools, prompt, system, cwd, task, goalId, projectId, signal, onEvent, resume, addDirs, purpose = 'trabajo' }) {
+  tier = savingTier(officeId, tier, purpose);
   const exclude = [];
   for (let attempt = 0; attempt < 3; attempt++) {
     const pick = choose(officeId, { tier, needsTools, enginePref: emp?.engine_pref, modelOverride: emp?.model_override, exclude });
     if (!pick) return { ok: false, error: needsTools
       ? 'No hay ninguna IA con herramientas disponible (instala/inicia sesión en Claude Code o Codex, o espera a que se renueve el límite de tu plan).'
       : 'No hay ninguna IA disponible en este ordenador.' };
+    if (task?.id && ['trabajo', 'unir', 'reparto'].includes(purpose)) update('tasks', task.id, { engine: pick.engine, model: pick.model || 'por defecto' });
+    if (emp?.id) emit('employee_model', { id: emp.id, engine: pick.engine, model: pick.model || 'por defecto', purpose });
     const t = toolsFor(emp || { tools: '[]' });
     const timeoutMs = getSetting(officeId, 'task_timeout_min', 20) * 60000;
     const res = await engines[pick.engine].run({
@@ -94,9 +105,10 @@ async function callAI(officeId, { emp, tier, needsTools, prompt, system, cwd, ta
     res.engine = pick.engine; res.model = res.model || pick.model || 'por defecto'; res.reason = pick.reason;
     if (res.tokens_in || res.tokens_out || res.cost_usd) {
       insert('usage', { office_id: officeId, employee_id: emp?.id ?? null, task_id: task?.id ?? null, project_id: projectId ?? task?.project_id ?? null,
-        engine: pick.engine, model: res.model, billing: res.billing || 'subscription', cost_usd: res.cost_usd || 0,
+        engine: pick.engine, model: res.model, billing: res.billing || 'subscription', cost_usd: res.cost_usd || 0, purpose,
         tokens_in: res.tokens_in || 0, tokens_out: res.tokens_out || 0 });
     }
+    if (pick.engine === 'claude') setSetting(0, 'claude_limits', engines.claude.limits);
     if (res.rateLimited && !signal?.aborted) {
       log(officeId, { employee_id: emp?.id, task_id: task?.id, goal_id: goalId, kind: 'warning', text: `${pick.engine} ha llegado al límite del plan. Paso el trabajo a otra IA.` });
       exclude.push(pick.engine);
@@ -248,7 +260,7 @@ Responde SOLO con JSON:
 
   const readable = [...new Set([...all('SELECT folder FROM projects WHERE office_id=? AND folder IS NOT NULL', officeId).map(r => r.folder), ...roots(officeId)])].filter(d => fs.existsSync(d));
   const cwd = project?.folder && fs.existsSync(project.folder) ? project.folder : (readable[0] || workspaceFor(officeId, null));
-  const res = await callAI(officeId, { emp: dir, tier: maxTier('normal', goal.importance), needsTools: true,
+  const res = await callAI(officeId, { emp: dir, tier: maxTier('normal', goal.importance), needsTools: true, purpose: 'plan',
     prompt, system: systemFor(officeId, dir, project), cwd, addDirs: readable.filter(d => d !== cwd), goalId, projectId: goal.project_id,
     onEvent: ev => { if (ev.kind === 'tool') setEmp(dir.id, 'working', `${ev.name}${ev.detail ? ': ' + ev.detail : ''}`); } });
   setEmp(dir.id, 'idle');
@@ -438,7 +450,7 @@ async function runTask(officeId, taskId) {
   let lastLog = 0;
   const tier = emp.tier && emp.tier !== 'auto' ? maxTier(emp.tier, t.importance === 'critical' ? 'critical' : 'low') : t.importance;
   const res = await callAI(officeId, {
-    emp, tier, needsTools: !!t.needs_tools, prompt, system: systemFor(officeId, emp, project), cwd, task: t, goalId: t.goal_id, signal: ctrl.signal,
+    emp, tier, needsTools: !!t.needs_tools, prompt, system: systemFor(officeId, emp, project), cwd, task: t, goalId: t.goal_id, signal: ctrl.signal, purpose: children.length ? 'unir' : 'trabajo',
     onEvent: ev => {
       if (ev.kind === 'tool') {
         setEmp(emp.id, 'working', `${ev.name}${ev.detail ? ': ' + ev.detail : ''}`);
@@ -491,7 +503,7 @@ async function reviewTask(officeId, taskId) {
   const dir = (parent && get('SELECT * FROM employees WHERE id=?', parent.employee_id)) || director(officeId);
   const emp = get('SELECT name FROM employees WHERE id=?', t.employee_id);
   setEmp(dir.id, 'reviewing', `Revisando a ${emp?.name}: ${t.title}`);
-  const res = await callAI(officeId, { emp: { ...dir, tools: '[]', engine_pref: 'auto' }, tier: t.importance === 'critical' ? 'normal' : 'low', needsTools: false,
+  const res = await callAI(officeId, { emp: { ...dir, tools: '[]', engine_pref: 'auto' }, tier: t.importance === 'critical' ? 'normal' : 'low', needsTools: false, purpose: 'revision',
     system: 'Eres el director de una oficina. Revisas entregables con criterio y sin ser quisquilloso. Responde solo JSON.',
     prompt: `Tarea encargada: ${t.title}\nInstrucciones: ${t.description}\nResultado esperado: ${t.expected || '-'}\n\nEntregable:\n"""\n${(t.result || '').slice(0, 12000)}\n"""\n\n¿Cumple lo pedido? Si le falta algo importante o tiene errores claros, recházalo explicando qué corregir.\nResponde SOLO: {"aprobado":true,"comentario":"una o dos frases"}`,
     task: t, goalId: t.goal_id });
@@ -546,7 +558,7 @@ Reglas: máximo ${maxSub} subtareas; instrucciones claras y completas; si una pa
 
 Responde SOLO JSON:
 {"lo_hago_yo":false,"resumen":"","subtareas":[{"ref":"s1","titulo":"","descripcion":"","empleado_id":0,"temporal":"","nombre_temporal":"","depende_de":[],"importancia":"normal","necesita_herramientas":true,"resultado_esperado":""}]}`;
-  const res = await callAI(officeId, { emp: { ...head, tools: '[]' }, tier: maxTier('normal', t.importance), needsTools: false, prompt,
+  const res = await callAI(officeId, { emp: { ...head, tools: '[]' }, tier: maxTier('normal', t.importance), needsTools: false, prompt, purpose: 'reparto',
     system: systemFor(officeId, head, project), cwd: workspaceFor(officeId, project), task: t, goalId: t.goal_id, projectId: t.project_id });
   if (get('SELECT status FROM tasks WHERE id=?', taskId).status === 'cancelled') { setEmp(head.id, 'idle'); return; }
   const plan = res.ok ? extractJSON(res.text) : null;
@@ -624,7 +636,7 @@ async function writeDoc(officeId, goalId) {
     ? tasks.filter(t => t.result).map(t => `## ${t.title}\n${t.result.slice(0, 14000)}`).join('\n\n')
     : (g.report || '');
   const dir = director(officeId);
-  const res = await callAI(officeId, { emp: { ...dir, tools: '[]' }, tier: 'normal', needsTools: false, goalId,
+  const res = await callAI(officeId, { emp: { ...dir, tools: '[]' }, tier: 'normal', needsTools: false, goalId, purpose: 'documento',
     system: 'Eres un editor que convierte trabajo de investigación en documentos claros, bonitos y fáciles de entender para una persona de negocio. Escribes en español natural.',
     prompt: `El propietario pidió:
 «${g.text}»
@@ -668,7 +680,7 @@ async function reportGoal(officeId, goalId) {
   for (const t of tasks) if (t.team) t.emp = `${t.emp} (con ${t.team})`;
   const cost = get('SELECT COALESCE(SUM(cost_usd),0) c FROM tasks WHERE goal_id=?', goalId).c;
   setEmp(dir.id, 'thinking', 'Preparando el informe final');
-  const res = await callAI(officeId, { emp: { ...dir, tools: '[]' }, tier: goal.importance === 'critical' ? 'critical' : 'normal', needsTools: false,
+  const res = await callAI(officeId, { emp: { ...dir, tools: '[]' }, tier: goal.importance === 'critical' ? 'critical' : 'normal', needsTools: false, purpose: 'informe',
     system: systemFor(officeId, dir, null),
     prompt: `Prepara el informe final para el propietario sobre este encargo: "${goal.text}"
 
@@ -720,7 +732,7 @@ export async function chat(officeId, employeeId, text, projectId = null) {
   const history = all('SELECT role, text FROM messages WHERE employee_id=? AND goal_id IS NULL ORDER BY id DESC LIMIT 12', employeeId).reverse();
   const needsTools = parseJSON(emp.tools, []).length > 0;
   try {
-    const res = await callAI(officeId, { emp, tier: emp.tier === 'auto' ? 'normal' : emp.tier, needsTools,
+    const res = await callAI(officeId, { emp, tier: emp.tier === 'auto' ? 'normal' : emp.tier, needsTools, purpose: 'chat',
       system: systemFor(officeId, emp, project) + '\n\nAhora estás hablando directamente con el propietario en tu despacho. Sé conversacional y breve.',
       prompt: emp.session_id ? text : `Conversación reciente:\n${history.slice(0, -1).map(m => `${m.role === 'owner' ? 'Propietario' : emp.name}: ${m.text}`).join('\n')}\n\nPropietario: ${text}`,
       resume: emp.session_id, cwd: workspaceFor(officeId, project), projectId, signal: ctrl.signal,

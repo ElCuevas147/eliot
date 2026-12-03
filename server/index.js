@@ -3,7 +3,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { exec } from 'node:child_process';
+import { exec, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { db, DATA_DIR, DB_PATH, all, get, run, insert, update, getSetting, setSetting, parseJSON } from './db.js';
 import { addClient, changed, log } from './bus.js';
@@ -38,6 +38,9 @@ function usageSummary(officeId) {
     byProject: all(`SELECT p.name, u.project_id, SUM(u.cost_usd) cost, COUNT(*) calls FROM usage u LEFT JOIN projects p ON p.id=u.project_id WHERE u.office_id=? AND strftime('%Y-%m',u.created_at)=strftime('%Y-%m','now') GROUP BY u.project_id ORDER BY cost DESC`, officeId),
     byTask: all(`SELECT t.id, t.title, t.cost_usd cost, t.engine, t.model, e.name emp FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE t.office_id=? AND t.cost_usd>0 ORDER BY t.id DESC LIMIT 30`, officeId),
     days: all(`SELECT date(created_at) d, SUM(cost_usd) cost, COUNT(*) calls FROM usage WHERE office_id=? AND created_at >= date('now','-30 day') GROUP BY d ORDER BY d`, officeId),
+    byPurpose: all(`SELECT COALESCE(purpose,'trabajo') purpose, COUNT(*) calls, SUM(cost_usd) cost, SUM(tokens_in+tokens_out) tokens FROM usage WHERE office_id=? AND date(created_at)>=date('now','-6 day') GROUP BY 1 ORDER BY cost DESC`, officeId),
+    byModelToday: all(`SELECT engine, model, COUNT(*) calls, SUM(cost_usd) cost, SUM(tokens_in+tokens_out) tokens FROM usage WHERE office_id=? AND date(created_at)=date('now') GROUP BY engine, model ORDER BY cost DESC`, officeId),
+    allOfficesToday: get(`SELECT COUNT(*) calls, COALESCE(SUM(cost_usd),0) cost FROM usage WHERE date(created_at)=date('now')`),
   };
 }
 
@@ -59,6 +62,7 @@ function snapshot(officeId) {
     automations: all('SELECT * FROM automations WHERE office_id=? ORDER BY id', officeId),
     usage: usageSummary(officeId),
     engines: Object.values(engineStatus).map(s => ({ ...s, limits: engines[s.id].limits })),
+    usingNow: all(`SELECT t.id, t.title, t.engine, t.model, e.name FROM tasks t JOIN employees e ON e.id=t.employee_id WHERE t.office_id=? AND t.status='running'`, officeId),
     tools: Object.entries(TOOLS).map(([k, v]) => ({ key: k, label: v.label })),
     integrations: INTEGRATIONS,
     defaults: { routing: DEFAULT_ROUTING },
@@ -88,7 +92,7 @@ const pick = (o, keys) => Object.fromEntries(keys.filter(k => o[k] !== undefined
 const EMP_FIELDS = ['name', 'role', 'specialty', 'personality', 'functions', 'instructions', 'objectives', 'color', 'avatar', 'tools', 'approval_tools', 'tier', 'engine_pref', 'model_override', 'department_id'];
 const PROJ_FIELDS = ['name', 'description', 'objectives', 'instructions', 'folder', 'budget_usd', 'status', 'color'];
 const AUTO_FIELDS = ['name', 'prompt', 'employee_id', 'project_id', 'schedule_kind', 'every_minutes', 'at_time', 'weekday', 'enabled'];
-const SETTING_KEYS = ['max_temps', 'roots', 'new_projects_dir', 'global_instructions', 'routing', 'concurrency', 'daily_budget_usd', 'task_timeout_min', 'max_tasks_per_goal', 'limit_threshold', 'owner_name'];
+const SETTING_KEYS = ['saving', 'max_temps', 'roots', 'new_projects_dir', 'global_instructions', 'routing', 'concurrency', 'daily_budget_usd', 'task_timeout_min', 'max_tasks_per_goal', 'limit_threshold', 'owner_name'];
 
 function openFolder(p) {
   const cmd = process.platform === 'win32' ? `explorer "${p}"` : process.platform === 'darwin' ? `open "${p}"` : `xdg-open "${p}"`;
@@ -108,7 +112,7 @@ async function api(req, res, url) {
     res.write('retry: 2000\n\n');
     return addClient(res);
   }
-  if (p === '/api/bootstrap') return send(res, 200, { offices: all('SELECT * FROM offices ORDER BY id'), engines: Object.values(engineStatus), platform: process.platform, home: os.homedir(), user: os.userInfo().username });
+  if (p === '/api/bootstrap') return send(res, 200, { backups: fs.existsSync(path.join(DATA_DIR, 'copias')) ? fs.readdirSync(path.join(DATA_DIR, 'copias')).filter(f => f.endsWith('.db')).length : 0, dataDir: DATA_DIR, offices: all('SELECT * FROM offices ORDER BY id'), engines: Object.values(engineStatus), platform: process.platform, home: os.homedir(), user: os.userInfo().username });
   if (p === '/api/offices' && m === 'POST') {
     const b = await body(req);
     if (!b.name) return send(res, 400, { error: 'Falta el nombre' });
@@ -129,6 +133,24 @@ async function api(req, res, url) {
     const unread = all('SELECT office_id, COUNT(*) n FROM notifications WHERE read=0 GROUP BY office_id');
     return send(res, 200, { list, unread });
   }
+  if (p === '/api/backups') {
+    const dir = path.join(DATA_DIR, 'copias');
+    const list = fs.existsSync(dir) ? fs.readdirSync(dir).filter(f => f.endsWith('.db')).map(f => ({ file: f, size: fs.statSync(path.join(dir, f)).size, mtime: fs.statSync(path.join(dir, f)).mtime })).sort((a, b) => b.mtime - a.mtime) : [];
+    return send(res, 200, list);
+  }
+  if (p === '/api/backups/restore' && m === 'POST') {
+    const b = await body(req);
+    const src = path.join(DATA_DIR, 'copias', path.basename(String(b.file || '')));
+    if (!fs.existsSync(src)) return send(res, 404, { error: 'Copia no encontrada' });
+    fs.copyFileSync(src, path.join(DATA_DIR, 'restaurar.db'));
+    send(res, 200, { ok: true });
+    // reiniciar ELIOT para aplicar la copia
+    setTimeout(() => {
+      spawn(process.execPath, process.argv.slice(1).filter(a => a !== '--open'), { cwd: process.cwd(), detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      process.kill(process.pid, 'SIGTERM');
+    }, 400);
+    return;
+  }
   if (p === '/api/offices/import' && m === 'POST') {
     const b = await body(req);
     const bp = parseBlueprint(b.blueprint);
@@ -146,7 +168,8 @@ async function api(req, res, url) {
       return send(res, 200, { dir, parent: path.dirname(dir), items, shortcuts });
     } catch (e) { return send(res, 400, { error: e.message }); }
   }
-  if (p === '/api/engines/refresh' && m === 'POST') { await detectAll(); changed(); return send(res, 200, engineStatus); }
+  if (p === '/api/engines/refresh' && m === 'POST') { await detectAll();
+try { const saved = getSetting(0, 'claude_limits'); if (saved) Object.assign(engines.claude.limits, saved, { status: saved.status === 'rejected' ? 'unknown' : saved.status }); } catch {} changed(); return send(res, 200, engineStatus); }
   if (p === '/api/open-folder' && m === 'POST') { const b = await body(req); if (b.path && fs.existsSync(b.path)) openFolder(b.path); return send(res, 200, { ok: true }); }
   if (p === '/api/file') {
     const f = url.searchParams.get('path');

@@ -9,8 +9,33 @@ export const DATA_DIR = process.env.ELIOT_DATA_DIR || path.join(os.homedir(), '.
 fs.mkdirSync(DATA_DIR, { recursive: true });
 export const DB_PATH = path.join(DATA_DIR, 'eliot.db');
 
+// Restaurar una copia pedida desde Ajustes (se hace al arrancar, antes de abrir la base de datos)
+const RESTORE = path.join(DATA_DIR, 'restaurar.db');
+if (fs.existsSync(RESTORE)) {
+  const keep = path.join(DATA_DIR, 'copias');
+  fs.mkdirSync(keep, { recursive: true });
+  if (fs.existsSync(DB_PATH)) fs.copyFileSync(DB_PATH, path.join(keep, `eliot-${new Date().toISOString().replace(/[:T]/g, '-').slice(0, 16)}-antes-de-restaurar.db`));
+  for (const ext of ['', '-wal', '-shm']) { try { fs.unlinkSync(DB_PATH + ext); } catch {} }
+  fs.renameSync(RESTORE, DB_PATH);
+  console.log('  Copia de seguridad restaurada');
+}
+
 export const db = new DatabaseSync(DB_PATH);
-db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+// synchronous=FULL: cada cambio queda escrito en disco al momento (también en Windows si se cierra la ventana de golpe)
+db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+
+// Pasar los cambios al archivo principal de vez en cuando y al cerrar
+export function checkpoint() { try { db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); } catch {} }
+setInterval(checkpoint, 60_000).unref();
+let closed = false;
+function shutdown(code = 0) {
+  if (closed) return; closed = true;
+  checkpoint();
+  try { db.close(); } catch {}
+  process.exit(code);
+}
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) { try { process.on(sig, () => shutdown(0)); } catch {} }
+process.on('exit', () => { if (!closed) { checkpoint(); } });
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS offices (
@@ -115,7 +140,8 @@ addColumn('employees', 'goal_id', 'INTEGER');
 addColumn('employees', 'is_head', 'INTEGER DEFAULT 0');      // jefe de departamento
 addColumn('tasks', 'parent_id', 'INTEGER');
 addColumn('goals', 'pdf', 'TEXT');
-addColumn('goals', 'doc', 'TEXT');   // documento para humanos (JSON) que va en el PDF                  // subtarea de un jefe de departamento
+addColumn('goals', 'doc', 'TEXT');
+addColumn('usage', 'purpose', 'TEXT');   // para qué se usó: plan, reparto, trabajo, revision, informe, documento, chat   // documento para humanos (JSON) que va en el PDF                  // subtarea de un jefe de departamento
 addColumn('tasks', 'kind', "TEXT DEFAULT 'work'");           // dept (encargo a un departamento) | work
 addColumn('tasks', 'phase', 'TEXT');                         // null | solo | consolidate
 db.exec(`CREATE TABLE IF NOT EXISTS notifications (

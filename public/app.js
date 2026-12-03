@@ -176,7 +176,7 @@ function render() {
   const claude = S.engines.find(e => e.id === 'claude');
   const plan = claude?.limits?.utilization;
   $('#chips').innerHTML = `
-    <span class="st-pill ${working ? 'live' : ''}" title="Coste equivalente de hoy: ${money(today)}${plan != null ? ` · plan de Claude al ${Math.round(plan * 100)}%` : ''}"><span class="dot"></span><span><b>${working}</b> trabajando</span>${queued ? `<span class="sep"></span><span><b>${queued}</b> en cola</span>` : ''}${plan != null ? `<span class="sep"></span><span>Plan <b>${Math.round(plan * 100)}%</b></span>` : ''}</span>
+    <button class="st-pill ${working ? 'live' : ''}" data-action="tab" data-tab="costs" title="Ver consumo"><span class="dot"></span><span><b>${working}</b> trabajando</span>${queued ? `<span class="sep"></span><span><b>${queued}</b> en cola</span>` : ''}${plan != null ? `<span class="sep"></span><span>5 h <b>${Math.round(plan * 100)}%</b></span>` : ''}${claude?.limits?.week?.utilization != null ? `<span>semana <b>${Math.round(claude.limits.week.utilization * 100)}%</b></span>` : ''}</button>
     ${need ? `<button class="st-pill need" data-action="tab" data-tab="control"><b>${need}</b> ${need === 1 ? 'te necesita' : 'te necesitan'}</button>` : ''}`;
   $('#badgeControl').textContent = need || '';
   const stopped = !!S.settings.emergency_stop;
@@ -191,7 +191,7 @@ function render() {
 }
 
 // Los paneles tienen partes fijas (formularios) y partes vivas (listas) para no borrar lo que escribes.
-const MORE = { costs: 'Gastos', automations: 'Automatizar', activity: 'Actividad', settings: 'Ajustes' };
+const MORE = { costs: 'Consumo', automations: 'Automatizar', activity: 'Actividad', settings: 'Ajustes' };
 function switchTab(t) {
   tab = t;
   document.querySelectorAll('#tabs [data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === t));
@@ -353,38 +353,54 @@ function taskRow(t) {
     </div></div>`;
 }
 
-// ---------- gastos ----------
+// ---------- consumo ----------
+const PURPOSE = { plan: 'ELIOT pensando y repartiendo', reparto: 'Jefes repartiendo', trabajo: 'Trabajo de los agentes', unir: 'Jefes uniendo resultados', revision: 'Revisiones', informe: 'Informes finales', documento: 'Redactar los PDF', chat: 'Chats directos' };
+const MODEL_NAME = m => ({ haiku: 'Haiku (barato)', sonnet: 'Sonnet (normal)', opus: 'Opus (el mejor, caro)', '': 'por defecto' }[m] ?? m);
+function resetText(ts) {
+  if (!ts) return '';
+  const d = new Date(ts * 1000), today = new Date();
+  const hm = d.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+  return d.toDateString() === today.toDateString() ? `se renueva hoy a las ${hm}` : `se renueva el ${d.toLocaleDateString('es-ES', { weekday: 'long', day: 'numeric' })} a las ${hm}`;
+}
+function meter(label, w) {
+  if (!w || w.utilization == null) return `<div class="small faint">${label}: aún sin datos (aparece tras la primera tarea)</div>`;
+  const used = Math.round(w.utilization * 100), left = Math.max(0, 100 - used);
+  return `<div style="margin-top:8px"><div class="row between small"><span><b>${label}</b></span><span>${left}% libre · ${resetText(w.resetsAt)}</span></div><div class="meter ${used > 80 ? 'high' : ''}"><i style="width:${Math.min(100, used)}%"></i></div></div>`;
+}
 function costsView() {
   const sum = arr => arr.reduce((s, u) => s + (u.cost || 0), 0);
-  const calls = arr => arr.reduce((s, u) => s + (u.calls || 0), 0);
-  const BILL = { subscription: 'Suscripción', api: 'API (pago por uso)', free: 'Gratis (local)' };
+  const U = S.usage, saving = S.settings.saving || 'normal';
+  const totalP = sum(U.byPurpose) || 1, totalM = sum(U.byModelToday) || 1;
+  const org = U.byPurpose.filter(p => ['plan', 'reparto', 'revision', 'documento', 'informe', 'unir'].includes(p.purpose)).reduce((s, p) => s + (p.cost || 0), 0);
+  const tips = [];
+  if (org / totalP > 0.45 && saving === 'normal') tips.push('Más de la mitad del gasto se va en organizar (planificar, repartir, revisar, redactar). Con el <b>modo ahorro</b> esas partes las hace el modelo barato.');
+  if (U.byModelToday.some(m => m.model === 'opus')) tips.push('Hoy se ha usado <b>Opus</b>, el modelo más caro. Solo se usa en encargos marcados como "Importante".');
   const claude = S.engines.find(e => e.id === 'claude');
-  const u = claude?.limits?.utilization;
-  const maxDay = Math.max(0.0001, ...S.usage.days.map(d => d.cost || 0));
   return `
-    <h2>Gastos y consumo</h2>
-    <div class="stats">
-      <div class="stat"><div class="v">${money(sum(S.usage.today))}</div><div class="l">Hoy (${calls(S.usage.today)} llamadas)</div></div>
-      <div class="stat"><div class="v">${money(sum(S.usage.month))}</div><div class="l">Este mes</div></div>
-      <div class="stat"><div class="v">${S.settings.daily_budget_usd ? money(S.settings.daily_budget_usd) : '—'}</div><div class="l">Límite diario</div></div>
-    </div>
-    <div class="card small">
-      <b>Cómo leer esto.</b> Las cifras son el <b>coste equivalente</b> que informa cada IA. Si usas tu <b>suscripción</b> (Claude Pro/Max, ChatGPT Plus/Pro) no te cobran esa cantidad: lo que gastas es parte del <b>límite de uso de tu plan</b>. Solo se pagaría dinero real con una <b>API de pago</b>, y ELIOT no la activa sin tu permiso. Los modelos locales son gratis (solo electricidad).
-      ${u != null ? `<div style="margin-top:10px">Límite de tu plan de Claude (ventana de 5 h): <b>${Math.round(u * 100)}%</b> usado${claude.limits.resetsAt ? ` · se renueva a las ${new Date(claude.limits.resetsAt * 1000).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })}` : ''}</div><div class="meter ${u > .8 ? 'high' : ''}"><i style="width:${Math.min(100, u * 100)}%"></i></div><div class="faint" style="margin-top:4px">Cuando se acerca al ${Math.round((S.settings.limit_threshold || .92) * 100)}%, ELIOT pasa el trabajo a otra IA disponible.</div>` : ''}
-    </div>
-    <h3>Últimos 30 días</h3>
-    <div style="display:flex;align-items:flex-end;gap:2px;height:70px;border-bottom:1px solid var(--line)">${S.usage.days.map(d => `<div title="${d.d}: ${money(d.cost)}" style="flex:1;background:var(--gold-d);height:${Math.max(2, (d.cost || 0) / maxDay * 100)}%;border-radius:2px 2px 0 0"></div>`).join('') || '<span class="faint small">Sin datos</span>'}</div>
-    <h3>Por IA y modelo (este mes)</h3>
-    <table><tr><th>IA</th><th>Modelo</th><th>Tipo</th><th class="num">Llamadas</th><th class="num">Coste</th></tr>
-    ${S.usage.month.map(u => `<tr><td>${esc(u.engine)}</td><td>${esc(u.model)}</td><td>${BILL[u.billing] || u.billing}</td><td class="num">${u.calls}</td><td class="num">${money(u.cost)}</td></tr>`).join('') || '<tr><td colspan=5 class="faint">Sin consumo</td></tr>'}</table>
-    <h3>Por empleado (este mes)</h3>
-    <table>${S.usage.byEmployee.map(u => `<tr><td>${esc(u.name || 'Sistema')}</td><td class="num">${u.calls} llamadas</td><td class="num">${money(u.cost)}</td></tr>`).join('') || '<tr><td class="faint">Sin datos</td></tr>'}</table>
-    <h3>Por proyecto (este mes)</h3>
-    <table>${S.usage.byProject.map(u => `<tr><td>${esc(u.name || 'Sin proyecto')}</td><td class="num">${u.calls} llamadas</td><td class="num">${money(u.cost)}</td></tr>`).join('') || '<tr><td class="faint">Sin datos</td></tr>'}</table>
-    <h3>Por tarea (últimas)</h3>
-    <table>${S.usage.byTask.map(t => `<tr><td>${esc(t.title).slice(0, 50)}</td><td>${esc(t.emp || '')}</td><td>${esc(t.engine || '')} ${esc(t.model || '')}</td><td class="num">${money(t.cost)}</td></tr>`).join('') || '<tr><td class="faint">Sin datos</td></tr>'}</table>
-    <h3>Costes fijos</h3>
-    <div class="small muted">ELIOT es software propio y local: 0 €. Suscripciones de IA: las que ya tengas. Sin alojamiento mientras funcione en tu ordenador. Si algún día lo llevas a un servidor para que trabaje 24 h, habría un coste de alojamiento aparte (ELIOT te lo consultará antes).</div>`;
+    <h2>Tus IAs</h2>
+    ${S.engines.map(e => `<div class="card">
+      <div class="row between"><b>${e.available ? '🟢' : '⚪'} ${esc(e.label)}</b><span class="small muted">${e.billing === 'free' ? 'Gratis' : e.available ? 'Con tu plan' : 'No instalada'}</span></div>
+      ${e.id === 'claude' && e.available ? meter('Límite de 5 horas', e.limits?.five || (e.limits?.utilization != null ? { utilization: e.limits.utilization, resetsAt: e.limits.resetsAt } : null)) + meter('Límite semanal', e.limits?.week) : ''}
+      ${e.id === 'codex' && e.available ? '<div class="small faint">Codex no informa de cuánto queda de tu plan de ChatGPT.</div>' : ''}
+      ${!e.available ? `<div class="small faint">${esc(e.note)}</div>` : ''}
+    </div>`).join('')}
+    <h2>Ahora mismo</h2>
+    ${S.usingNow.length ? `<div class="card">${S.usingNow.map(u => `<div class="row between small" style="padding:4px 0"><span><b>${esc(u.name)}</b> · ${esc(u.title).slice(0, 50)}</span><span class="badge">${esc(u.engine || '…')} ${esc(MODEL_NAME(u.model || ''))}</span></div>`).join('')}</div>` : '<div class="card small muted">Nadie está usando IA en este momento.</div>'}
+    <h2>Modo de gasto</h2>
+    <div class="pill-row" style="margin-bottom:6px">${[['normal', 'Normal'], ['ahorro', 'Ahorro'], ['maximo', 'Ahorro máximo']].map(([k, l]) => `<button class="${saving === k ? 'on' : ''}" data-action="set-saving" data-v="${k}">${l}</button>`).join('')}</div>
+    <div class="small muted">${{ normal: 'Planificar, repartir y trabajar usan Sonnet; lo sencillo, Haiku; Opus solo en encargos "Importante".', ahorro: 'Planificar, repartir, revisar y redactar informes pasan a Haiku. El trabajo de verdad sigue con el modelo que toque.', maximo: 'Todo lo que no esté marcado como "Importante" se hace con Haiku. Gasta mucho menos, pero la calidad baja.' }[saving]}</div>
+    ${tips.map(t => `<div class="notice" style="margin:10px 0 0">${t}</div>`).join('')}
+    <h2>En qué se gasta <span class="small muted">(últimos 7 días)</span></h2>
+    ${U.byPurpose.length ? U.byPurpose.map(p => `<div style="margin-bottom:8px"><div class="row between small"><span>${esc(PURPOSE[p.purpose] || p.purpose)}</span><span>${Math.round((p.cost || 0) / totalP * 100)}% · ${p.calls} llamadas</span></div><div class="meter"><i style="width:${(p.cost || 0) / totalP * 100}%;background:var(--gold)"></i></div></div>`).join('') : '<div class="small faint">Todavía no hay datos.</div>'}
+    <h2>Hoy por modelo</h2>
+    <table><tr><th>IA y modelo</th><th class="num">Llamadas</th><th class="num">Tokens</th><th class="num">Parte</th></tr>
+    ${U.byModelToday.map(m => `<tr><td>${esc(m.engine)} · ${esc(MODEL_NAME(m.model))}</td><td class="num">${m.calls}</td><td class="num">${Math.round((m.tokens || 0) / 1000)} mil</td><td class="num">${Math.round((m.cost || 0) / totalM * 100)}%</td></tr>`).join('') || '<tr><td colspan=4 class="faint">Sin uso hoy</td></tr>'}</table>
+    <div class="small faint" style="margin-top:6px">Coste equivalente de hoy: ${money(sum(U.today))} en esta oficina · ${money(U.allOfficesToday?.cost)} en todas. Con suscripción no se cobra aparte: lo que importa es el % de límite de arriba.</div>
+    <details style="margin-top:16px"><summary class="small muted">Más detalle (por persona, proyecto y tarea)</summary>
+      <h3>Por persona (este mes)</h3><table>${U.byEmployee.map(u => `<tr><td>${esc(u.name || 'Sistema')}</td><td class="num">${u.calls} llamadas</td><td class="num">${money(u.cost)}</td></tr>`).join('') || '<tr><td class="faint">Sin datos</td></tr>'}</table>
+      <h3>Por proyecto (este mes)</h3><table>${U.byProject.map(u => `<tr><td>${esc(u.name || 'Sin proyecto')}</td><td class="num">${u.calls} llamadas</td><td class="num">${money(u.cost)}</td></tr>`).join('') || '<tr><td class="faint">Sin datos</td></tr>'}</table>
+      <h3>Últimas tareas</h3><table>${U.byTask.map(t => `<tr><td>${esc(t.title).slice(0, 48)}</td><td>${esc(t.emp || '')}</td><td>${esc(MODEL_NAME(t.model || ''))}</td><td class="num">${money(t.cost)}</td></tr>`).join('') || '<tr><td class="faint">Sin datos</td></tr>'}</table>
+    </details>`;
 }
 
 // ---------- ajustes ----------
@@ -429,7 +445,7 @@ function settingsSkeleton() {
     ${S.integrations.map(i => `<div class="card small"><b>${esc(i.label)}</b> <span class="badge ${i.state === 'bloqueado' ? 's-failed' : 's-pending'}">${i.state === 'bloqueado' ? 'Bloqueado' : 'Pendiente de configurar'}</span><div class="muted">${esc(i.note)}</div></div>`).join('')}
     <h2>Seguridad y datos</h2>
     <div class="small muted">Datos guardados en <code>${esc(S.dataDir)}</code>. Copia automática diaria (se guardan 14).</div>
-    <div class="row" style="margin-top:8px"><button class="btn sm" data-action="backup">💾 Copia ahora</button><button class="btn sm" data-action="changes">🕓 Historial de cambios</button></div>
+    <div class="row" style="margin-top:8px"><button class="btn sm" data-action="backup">Hacer copia ahora</button><button class="btn sm" data-action="restore-list">Recuperar una copia</button><button class="btn sm" data-action="changes">Historial de cambios</button></div>
     <h2>Oficinas</h2>
     <p class="muted small">Puedes tener varias oficinas separadas en este ordenador (por ejemplo, una para cada cliente de Elliot Manager). Sus datos no se mezclan.</p>
     <div class="row"><select id="officeSwitch"></select><button class="btn sm" data-action="switch-office">Cambiar</button><button class="btn sm" data-action="new-office">＋ Nueva oficina</button>
@@ -622,14 +638,16 @@ function employeeForm() {
 let W = {};
 async function wizard(b, step = 1) {
   $('#modal').dataset.locked = W.allowClose ? '' : '1';
-  if (!W.started) W = { started: true, owner: b?.user || '', name: '', template: 'jefe', projects: [], engines: b?.engines, allowClose: W.allowClose };
+  if (!W.started) W = { started: true, owner: b?.user || '', name: '', template: 'jefe', projects: [], engines: b?.engines, allowClose: W.allowClose, backups: b?.backups || 0 };
   if (b?.engines) W.engines = b.engines;
   const steps = `<div class="steps">${[1, 2, 3, 4].map(i => `<i class="${i <= step ? 'on' : ''}"></i>`).join('')}</div>`;
   if (step === 1) modal(`<h1>Bienvenido a ELIOT</h1><p class="muted">Tu oficina virtual de inteligencia artificial. Vamos a prepararla para este ordenador en 4 pasos.</p>${steps}
     <div class="field"><label>¿Cómo te llamas?</label><input type="text" id="w_owner" value="${esc(W.owner)}"></div>
     <div class="field"><label>Nombre de tu oficina / empresa</label><input type="text" id="w_name" value="${esc(W.name || '')}" placeholder="Bestep, Tarjeta Local, …"></div>
+    <div class="card small hidden" id="wizRestore" style="border-color:var(--gold-line);background:var(--gold-soft)"><b>Hay copias de seguridad de oficinas anteriores en este ordenador.</b> Si has perdido tu oficina, recupérala en vez de empezar de cero. <button class="btn sm primary" data-action="restore-list" style="margin-left:6px">Recuperar mi oficina</button></div>
     <div class="card small">¿Te han entregado un <b>archivo de oficina</b> (.eliot.json)? <label class="btn sm gold" style="margin-left:6px">📥 Importarlo<input type="file" accept=".json" hidden id="wizImport"></label><div class="faint">Se crea la oficina completa con su equipo. Luego solo tienes que añadir tus proyectos.</div></div>
     <div class="row"><div class="grow"></div>${W.allowClose ? '<button class="btn ghost" data-action="wiz-cancel">Cancelar</button>' : ''}<button class="btn gold" data-action="wiz" data-step="2">Siguiente →</button></div>`);
+  if (step === 1 && W.backups) $('#wizRestore')?.classList.remove('hidden');
   if (step === 1) $('#wizImport').onchange = ev => importOfficeFile(ev.target.files[0], val('w_owner'));
   if (step === 2) modal(`<h1>Tus inteligencias artificiales</h1><p class="muted">Esto es lo que he encontrado en este ordenador. Cada IA usa tu propia cuenta.</p>${steps}
     <div id="wizEngines">${W.engines.map(e => `<div class="card engine-card"><span style="font-size:20px">${e.available ? '🟢' : '⚪'}</span><div><b>${esc(e.label)}</b><div class="small muted">${esc(e.note)}</div></div><span></span></div>`).join('')}</div>
@@ -723,6 +741,22 @@ function openTarget(t) {
 }
 
 const ACTIONS = {
+  'restore-list': async () => {
+    const list = await api('backups');
+    const wasLocked = $('#modal').dataset.locked;
+    modal(`<div class="row between"><h1>Recuperar una copia</h1><button class="btn ghost" data-action="${wasLocked ? 'wiz-back' : 'close-modal'}">✕</button></div>
+      <p class="muted small">ELIOT guarda una copia al arrancar, cada día y antes de cambios grandes. Al recuperar una, ELIOT se reinicia y vuelve a ese momento. La situación actual también se guarda como copia, por si te arrepientes.</p>
+      ${list.map(b => `<div class="row between" style="padding:8px 0;border-bottom:1px solid var(--line)"><div><b>${new Date(b.mtime).toLocaleString('es-ES', { dateStyle: 'medium', timeStyle: 'short' })}</b><div class="small faint">${esc(b.file)} · ${Math.round(b.size / 1024)} KB</div></div><button class="btn sm primary" data-action="restore-do" data-file="${esc(b.file)}">Recuperar</button></div>`).join('') || '<div class="empty">No hay copias en este ordenador.</div>'}`, true);
+  },
+  'wiz-back': async () => wizard(await api('bootstrap'), 1),
+  'restore-do': async el => {
+    if (!confirm('ELIOT volverá a como estaba en esa copia y se reiniciará. ¿Seguir?')) return;
+    await post('backups/restore', { file: el.dataset.file });
+    $('#modalBox').innerHTML = '<h1>Recuperando…</h1><p class="muted">ELIOT se está reiniciando con tu copia. La página se recargará sola.</p>';
+    const wait = async () => { try { const b = await fetch('/api/bootstrap').then(r => r.json()); if (b.offices) { location.href = location.pathname; return; } } catch {} setTimeout(wait, 1200); };
+    setTimeout(wait, 2500);
+  },
+  'set-saving': async el => { await patch('settings', { saving: el.dataset.v }); toast('Modo de gasto: ' + el.textContent); refresh(); },
   'toggle-theme': () => { const order = ['auto', 'light', 'dark']; const next = order[(order.indexOf(themePref()) + 1) % 3]; try { localStorage.setItem('eliot.theme', next); } catch {} applyTheme(); toast('Tema ' + THEME_LABEL[next]); },
   'add-root': () => { const v = val('rootNew'); if (!v) return toast('Escribe o elige una carpeta', true); saveRoots([...(S.settings.roots || []), v]); $('#rootNew').value = ''; },
   'add-home': async () => { const b = await api('bootstrap'); if (confirm(`ELIOT podrá leer toda tu carpeta de usuario (${b.home}). ¿Seguir?`)) saveRoots([...(S.settings.roots || []), b.home]); },

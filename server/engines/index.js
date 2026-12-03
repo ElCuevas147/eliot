@@ -27,6 +27,9 @@ function limited(engineId, officeId) {
   const e = engines[engineId];
   if (e.limits.status === 'rejected') return true;
   const threshold = getSetting(officeId, 'limit_threshold', 0.92);
+  if (engineId === 'claude' && e.limits.week?.utilization != null && e.limits.week.utilization >= Math.max(threshold, 0.97)) {
+    if (e.limits.week.resetsAt && Date.now() / 1000 > e.limits.week.resetsAt) e.limits.week.utilization = 0; else return true;
+  }
   if (engineId === 'claude' && e.limits.utilization != null && e.limits.utilization >= threshold) {
     // si ya pasó la hora de reinicio, se vuelve a permitir
     if (e.limits.resetsAt && Date.now() / 1000 > e.limits.resetsAt) { e.limits.utilization = 0; e.limits.status = 'allowed'; return false; }

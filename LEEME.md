@@ -114,13 +114,26 @@ La primera vez, un asistente te pide el nombre de tu oficina, detecta tus IA y t
 
 En 💶 Gastos, las cifras son el **coste equivalente** que informa cada IA. Con suscripción no se cobra aparte: sirve para ver qué empleado, tarea o proyecto consume más de tu plan.
 
-## 6. Dónde están mis datos
+## 6. Consumo y límites
+
+En **Más → Consumo** (o pulsando el indicador de estado de arriba) ves:
+- **Cuánto te queda de tu plan de Claude**: el límite de 5 horas y el semanal, y cuándo se renueva cada uno.
+- **Quién está usando IA ahora mismo** y con qué modelo.
+- **En qué se va el gasto**: ELIOT pensando, jefes repartiendo, trabajo de los agentes, revisiones, informes y chats.
+- **Modo de gasto**:
+  - **Normal.**
+  - **Ahorro:** organizar, revisar y redactar pasan al modelo barato.
+  - **Ahorro máximo:** todo lo que no sea "Importante" va con el modelo barato.
+
+## 7. Dónde están mis datos
 
 - Base de datos y copias de este ordenador: carpeta `.eliot` dentro de tu usuario (`~/.eliot` en Mac, `C:\Users\<tú>\.eliot` en Windows).
 - Proyectos sin carpeta propia: `~/ELIOT-proyectos/`.
-- Para pasar tu oficina a otro ordenador, copia la carpeta `.eliot`. Las cuentas de IA se inician en el otro ordenador.
+- Todo se guarda en disco **al momento**, también en Windows y aunque se cierre la ventana de golpe. Cerrar ELIOT no borra nada.
+- ELIOT hace copias de seguridad al arrancar, cada día y antes de cambios grandes. Si algo se pierde: **Ajustes → Seguridad y datos → Recuperar una copia** (o, si al abrir ELIOT sale el asistente de bienvenida, el botón **Recuperar mi oficina**).
+- Cada ordenador tiene sus propios datos: si abres ELIOT en otro PC, empieza vacío. Para pasar tu oficina a otro ordenador, copia la carpeta `.eliot`. Las cuentas de IA se inician en el otro ordenador.
 
-## 7. Para más adelante: Elliot Manager
+## 8. Para más adelante: Elliot Manager
 
 La base ya está preparada para crear oficinas para otras empresas:
 - Varias oficinas separadas, cada una con sus empleados, proyectos, permisos, gastos e historial.

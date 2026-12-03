@@ -13,7 +13,7 @@ export const models = [
 ];
 
 // Estado del límite del plan (lo informa Claude Code en cada ejecución).
-export const limits = { utilization: null, resetsAt: null, status: 'unknown', updated: null };
+export const limits = { utilization: null, resetsAt: null, status: 'unknown', updated: null, five: null, week: null };
 
 export async function detect() {
   const v = await version('claude');
@@ -91,10 +91,14 @@ export function run(opts) {
           if (c.type === 'thinking') opts.onEvent?.({ kind: 'thinking' });
         }
       } else if (ev.type === 'rate_limit_event' && ev.rate_limit_info) {
-        const w = ev.rate_limit_info.unifiedWindows?.five_hour || ev.rate_limit_info;
-        limits.utilization = w.utilization ?? null;
-        limits.resetsAt = w.resetsAt ?? ev.rate_limit_info.resetsAt ?? null;
-        limits.status = ev.rate_limit_info.status;
+        const info = ev.rate_limit_info, win = info.unifiedWindows || {};
+        const pickW = w => w ? { utilization: w.utilization ?? null, resetsAt: w.resetsAt ?? null, status: w.status || null } : null;
+        limits.five = pickW(win.five_hour) || limits.five;
+        limits.week = pickW(win.seven_day) || limits.week;
+        const w = win.five_hour || info;
+        limits.utilization = w.utilization ?? limits.utilization;
+        limits.resetsAt = w.resetsAt ?? info.resetsAt ?? limits.resetsAt;
+        limits.status = info.status;
         limits.updated = Date.now();
       } else if (ev.type === 'result' || ev.total_cost_usd !== undefined) {
         res.ok = !ev.is_error && ev.subtype !== 'error_during_execution';
