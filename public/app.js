@@ -270,7 +270,7 @@ const LIVE = {
         ${g.status === 'needs_info' ? `<div class="row" style="margin-top:8px"><input type="text" class="grow" id="ans${g.id}" placeholder="Responde a ELIOT"><button class="btn primary sm" data-action="answer-goal" data-id="${g.id}">Responder</button></div>` : ''}
         <div class="acts">
           ${ts.length ? `<button class="btn sm" data-action="view-goal" data-id="${g.id}">${g.report && ['done', 'failed'].includes(g.status) ? 'Ver informe' : 'Ver detalle'}</button>` : ''}
-          <a class="btn sm" href="/informe/${g.id}.pdf" target="_blank" rel="noopener">PDF</a>
+          ${g.needs_report || g.pdf ? `<a class="btn sm" href="/informe/${g.id}.pdf" target="_blank" rel="noopener">${['done', 'failed'].includes(g.status) ? 'Informe PDF' : 'PDF'}</a>` : ''}
           ${['planning', 'running', 'needs_info'].includes(g.status) ? `<button class="btn sm ghost" data-action="cancel-goal" data-id="${g.id}">Cancelar</button>` : ''}
         </div>
       </div>`;
@@ -370,7 +370,7 @@ function meter(label, w) {
 }
 function costsView() {
   const sum = arr => arr.reduce((s, u) => s + (u.cost || 0), 0);
-  const U = S.usage, saving = S.settings.saving || 'normal';
+  const U = S.usage, saving = S.settings.saving || 'ahorro';
   const totalP = sum(U.byPurpose) || 1, totalM = sum(U.byModelToday) || 1;
   const org = U.byPurpose.filter(p => ['plan', 'reparto', 'revision', 'documento', 'informe', 'unir'].includes(p.purpose)).reduce((s, p) => s + (p.cost || 0), 0);
   const tips = [];
@@ -389,7 +389,7 @@ function costsView() {
     ${S.usingNow.length ? `<div class="card">${S.usingNow.map(u => `<div class="row between small" style="padding:4px 0"><span><b>${esc(u.name)}</b> · ${esc(u.title).slice(0, 50)}</span><span class="badge">${esc(u.engine || '…')} ${esc(MODEL_NAME(u.model || ''))}</span></div>`).join('')}</div>` : '<div class="card small muted">Nadie está usando IA en este momento.</div>'}
     <h2>Modo de gasto</h2>
     <div class="pill-row" style="margin-bottom:6px">${[['normal', 'Normal'], ['ahorro', 'Ahorro'], ['maximo', 'Ahorro máximo']].map(([k, l]) => `<button class="${saving === k ? 'on' : ''}" data-action="set-saving" data-v="${k}">${l}</button>`).join('')}</div>
-    <div class="small muted">${{ normal: 'Planificar, repartir y trabajar usan Sonnet; lo sencillo, Haiku; Opus solo en encargos "Importante".', ahorro: 'Planificar, repartir, revisar y redactar informes pasan a Haiku. El trabajo de verdad sigue con el modelo que toque.', maximo: 'Todo lo que no esté marcado como "Importante" se hace con Haiku. Gasta mucho menos, pero la calidad baja.' }[saving]}</div>
+    <div class="small muted">${{ normal: 'ELIOT y los jefes piensan con Sonnet. Las tareas usan Haiku salvo las complejas (Sonnet). Opus solo en encargos "Importante".', ahorro: 'Recomendado. Organizar (planificar, repartir, revisar, unir, redactar) lo hace Haiku. Las tareas usan Haiku salvo las complejas (Sonnet). Opus solo en encargos "Importante".', maximo: 'Todo lo que no esté marcado como "Importante" se hace con Haiku. Gasta mucho menos, pero la calidad baja.' }[saving]}</div>
     ${tips.map(t => `<div class="notice" style="margin:10px 0 0">${t}</div>`).join('')}
     <h2>En qué se gasta <span class="small muted">(últimos 7 días)</span></h2>
     ${U.byPurpose.length ? U.byPurpose.map(p => `<div style="margin-bottom:8px"><div class="row between small"><span>${esc(PURPOSE[p.purpose] || p.purpose)}</span><span>${Math.round((p.cost || 0) / totalP * 100)}% · ${p.calls} llamadas</span></div><div class="meter"><i style="width:${(p.cost || 0) / totalP * 100}%;background:var(--gold)"></i></div></div>`).join('') : '<div class="small faint">Todavía no hay datos.</div>'}

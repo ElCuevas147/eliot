@@ -95,7 +95,7 @@ function mergeFiles(...lists) { return [...new Set(lists.flat().filter(Boolean))
 // Modo ahorro: baja el nivel de las tareas de organización (planificar, repartir, revisar, redactar) y, en ahorro máximo, todo lo no crítico.
 const DOWN = { critical: 'normal', normal: 'low', low: 'low' };
 function savingTier(officeId, tier, purpose) {
-  const mode = getSetting(officeId, 'saving', 'normal');
+  const mode = getSetting(officeId, 'saving', 'ahorro');
   if (mode === 'ahorro' && ['plan', 'reparto', 'revision', 'documento', 'informe'].includes(purpose) && tier === 'normal') return 'low';
   if (mode === 'maximo' && tier !== 'critical') return 'low';
   return tier;
@@ -266,15 +266,17 @@ B) Si es trabajo, crea tareas. El propietario puede pedir VARIAS cosas en un mis
 - Cada tarea: "empleado_id" del JEFE del departamento que corresponda (lo normal), de un empleado concreto si es algo muy pequeño, o "temporal" si no encaja en ningún departamento.
 - "proyecto": el nombre EXACTO de un proyecto de la lista si la tarea es sobre él. Si hay que crear algo nuevo (una web nueva, por ejemplo), pon "nuevo_proyecto" con un nombre corto y se creará su carpeta.
 - Máximo ${maxTasks} tareas. Una sola si basta.
-- "importancia": "low" para cosas simples, "normal" para la mayoría, "critical" SOLO si un error sería caro (dinero, producción, decisiones importantes). Decide qué modelo se usa y cuánto cuesta.
+- "importancia" decide el modelo y el gasto. AHORRA: usa "low" (modelo barato, Haiku) por defecto: buscar en internet, recopilar datos, listas, resúmenes, textos cortos o medianos, emails, posts, imágenes/SVG, cambios sencillos en archivos o webs. "normal" (Sonnet) SOLO si exige razonamiento complejo, código difícil o un documento largo de mucha calidad. "critical" (Opus) SOLO si el propietario lo marca como importante o un error saldría caro.
 - "necesita_herramientas": true si debe buscar en internet o leer/crear archivos.
 - "requiere_aprobacion": true si implica publicar, contactar a terceros, gastar dinero o tocar algo en producción.
 - En "respuesta" puedes además decirle al propietario en una frase cómo lo has repartido.
 C) Puedes ESPECIALIZAR o reconfigurar a tu equipo si el propietario lo pide (o si claramente ayuda): usa "actualizar_empleados" con el id y los campos que cambian ("especialidad", "funciones", "instrucciones", "objetivos", "cargo"). Escríbelos completos y concretos para su sector. Se aplican de verdad y quedan registrados.
 D) Pregunta ("preguntas", máximo 2) solo si falta algo imprescindible.${asked ? ' Ya preguntaste antes: NO vuelvas a preguntar; avanza con suposiciones razonables y dilas.' : ' Prefiere avanzar con suposiciones razonables (y decirlas).'}
 
+- "informe": true SOLO si el resultado es mucha información que conviene explicar en un documento (investigaciones, análisis, comparativas, estrategias, planes). false si es algo concreto: una imagen, un archivo, un texto corto, un cambio en una web, una tarea sencilla. Los informes gastan bastante: no los pidas si no aportan.
+
 Responde SOLO con JSON:
-{"respuesta":"","resumen":"","preguntas":[],"actualizar_empleados":[{"empleado_id":0,"cargo":"","especialidad":"","funciones":"","instrucciones":"","objetivos":""}],"tareas":[{"ref":"t1","titulo":"","descripcion":"instrucciones claras y completas","empleado_id":0,"temporal":"","nombre_temporal":"","proyecto":"","nuevo_proyecto":"","depende_de":[],"importancia":"normal","necesita_herramientas":true,"requiere_aprobacion":false,"resultado_esperado":""}]}`;
+{"respuesta":"","resumen":"","informe":false,"preguntas":[],"actualizar_empleados":[{"empleado_id":0,"cargo":"","especialidad":"","funciones":"","instrucciones":"","objetivos":""}],"tareas":[{"ref":"t1","titulo":"","descripcion":"instrucciones claras y completas","empleado_id":0,"temporal":"","nombre_temporal":"","proyecto":"","nuevo_proyecto":"","depende_de":[],"importancia":"normal","necesita_herramientas":true,"requiere_aprobacion":false,"resultado_esperado":""}]}`;
 
   const readable = [...new Set([...all('SELECT folder FROM projects WHERE office_id=? AND folder IS NOT NULL', officeId).map(r => r.folder), ...roots(officeId)])].filter(d => fs.existsSync(d));
   const cwd = project?.folder && fs.existsSync(project.folder) ? project.folder : (readable[0] || workspaceFor(officeId, null));
@@ -299,13 +301,12 @@ Responde SOLO con JSON:
   if (updated.length) plan.respuesta = `${plan.respuesta || ''}\n\n✅ He actualizado la ficha de: ${updated.join(', ')}.`.trim();
   if (plan.respuesta && !tasks.length) {
     update('goals', goalId, { status: 'done', plan: JSON.stringify(plan), report: plan.respuesta, finished_at: now(), files: mergeFiles(res.files || [], extractPaths(plan.respuesta, cwd)) });
-    insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text: plan.respuesta + `\n\n📄 [Abrir informe completo en PDF](${pdfLink(goalId)})` });
-    ensureDoc(officeId, goalId).then(() => makePDF(goalId)).catch(() => {});
+    insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text: plan.respuesta });
     log(officeId, { goal_id: goalId, employee_id: dir.id, kind: 'plan', text: 'ELIOT te ha respondido' });
     notify(officeId, { kind: 'reply', title: 'ELIOT te ha respondido', text: plan.respuesta, employee_id: dir.id, goal_id: goalId });
     return;
   }
-  update('goals', goalId, { plan: JSON.stringify(plan) });
+  update('goals', goalId, { plan: JSON.stringify(plan), needs_report: plan.informe === true || goal.importance === 'critical' ? 1 : 0 });
   if (!tasks.length) {
     update('goals', goalId, { status: 'needs_info' });
     const q = (plan.preguntas || []).map(x => '• ' + x).join('\n');
@@ -343,7 +344,7 @@ Responde SOLO con JSON:
   }
   update('goals', goalId, { status: 'running' });
   insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee',
-    text: `${plan.respuesta || plan.resumen || 'Entendido, me pongo.'}\n\n${who.join('\n')}\n\n📄 [Ver el progreso completo en PDF](${pdfLink(goalId)})${(plan.preguntas || []).length ? '\n\nDudas que convendría aclarar: ' + plan.preguntas.join(' / ') : ''}` });
+    text: `${plan.respuesta || plan.resumen || 'Entendido, me pongo.'}\n\n${who.join('\n')}${plan.informe === true ? '\n\n📄 Cuando terminen prepararé un informe en PDF.' : ''}${(plan.preguntas || []).length ? '\n\nDudas que convendría aclarar: ' + plan.preguntas.join(' / ') : ''}` });
   notify(officeId, { kind: 'plan', title: `ELIOT ha repartido ${tasks.length} tarea(s)`, text: who.join(' · '), employee_id: dir.id, goal_id: goalId });
   log(officeId, { goal_id: goalId, employee_id: dir.id, kind: 'plan', text: `ELIOT reparte ${tasks.length} tarea(s)${temps ? ` y contrata ${temps} ayudante(s)` : ''} (${res.reason})` });
   tick();
@@ -466,7 +467,8 @@ async function runTask(officeId, taskId) {
   ].filter(Boolean).join('\n\n');
 
   let lastLog = 0;
-  const tier = emp.tier && emp.tier !== 'auto' ? maxTier(emp.tier, t.importance === 'critical' ? 'critical' : 'low') : t.importance;
+  let tier = emp.tier && emp.tier !== 'auto' ? maxTier(emp.tier, t.importance === 'critical' ? 'critical' : 'low') : t.importance;
+  if (children.length && t.importance !== 'critical') tier = 'low';
   const res = await callAI(officeId, {
     emp, tier, needsTools: !!t.needs_tools, prompt, system: systemFor(officeId, emp, project), cwd, task: t, goalId: t.goal_id, signal: ctrl.signal, purpose: children.length ? 'unir' : 'trabajo',
     onEvent: ev => {
@@ -572,11 +574,11 @@ Tu equipo:
 ${team.map(m => `- id ${m.id}: ${m.name}, ${m.role}. ${m.specialty || ''}. Herramientas: ${parseJSON(m.tools, []).join(', ')}${m.paused ? ' [EN PAUSA]' : ''} · tareas en cola: ${load(m.id)}`).join('\n') || '- (nadie todavía)'}
 
 Reparte el trabajo entre tu equipo (lo normal es una parte para cada uno, trabajando a la vez). Si hace falta más gente de la que tienes, contrata ayudantes temporales para tu departamento ("temporal" con un perfil: ${Object.keys(TEMP_PROFILES).join(', ')}; máximo ${maxTemps}). Si es tan pequeño que lo haces tú en un paso, pon "lo_hago_yo": true.
-Reglas: máximo ${maxSub} subtareas; instrucciones claras y completas; si una parte necesita otra, usa "depende_de"; "importancia" low/normal/critical decide el modelo (usa low para lo sencillo).
+Reglas: máximo ${maxSub} subtareas; instrucciones claras y completas; si una parte necesita otra, usa "depende_de". "importancia" decide el modelo: usa "low" (barato) por defecto y "normal" solo si la parte exige razonamiento complejo, código difícil o un texto largo de mucha calidad. Si la tarea es pequeña, mejor "lo_hago_yo" o una sola subtarea: cada persona extra gasta.
 
 Responde SOLO JSON:
 {"lo_hago_yo":false,"resumen":"","subtareas":[{"ref":"s1","titulo":"","descripcion":"","empleado_id":0,"temporal":"","nombre_temporal":"","depende_de":[],"importancia":"normal","necesita_herramientas":true,"resultado_esperado":""}]}`;
-  const res = await callAI(officeId, { emp: { ...head, tools: '[]' }, tier: maxTier('normal', t.importance), needsTools: false, prompt, purpose: 'reparto',
+  const res = await callAI(officeId, { emp: { ...head, tools: '[]' }, tier: t.importance === 'critical' ? 'normal' : 'low', needsTools: false, prompt, purpose: 'reparto',
     system: systemFor(officeId, head, project), cwd: workspaceFor(officeId, project), task: t, goalId: t.goal_id, projectId: t.project_id });
   if (get('SELECT status FROM tasks WHERE id=?', taskId).status === 'cancelled') { setEmp(head.id, 'idle'); return; }
   const plan = res.ok ? extractJSON(res.text) : null;
@@ -687,8 +689,29 @@ function checkGoal(officeId, goalId) {
   if (!goal || !['running'].includes(goal.status)) return;
   const tasks = all('SELECT status FROM tasks WHERE goal_id=? AND parent_id IS NULL', goalId);
   if (!tasks.length || tasks.some(t => !['done', 'failed', 'cancelled'].includes(t.status))) return;
+  if (!goal.needs_report) return finishQuick(officeId, goalId);
   update('goals', goalId, { status: 'reporting' });
   reportGoal(officeId, goalId).catch(e => log(officeId, { goal_id: goalId, kind: 'error', text: 'Error en informe: ' + e.message }));
+}
+
+// Cierre sin informe: resumen breve sin gastar IA
+function finishQuick(officeId, goalId) {
+  const goal = get('SELECT * FROM goals WHERE id=?', goalId);
+  const dir = director(officeId);
+  const tasks = all(`SELECT t.*, e.name AS emp FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE t.goal_id=? AND t.parent_id IS NULL ORDER BY t.id`, goalId);
+  const failed = tasks.filter(t => t.status !== 'done');
+  const files = [...new Set(all('SELECT outputs FROM tasks WHERE goal_id=?', goalId).flatMap(t => parseJSON(t.outputs, [])))];
+  const clip = (x, n) => { x = String(x || '').trim(); return x.length > n ? x.slice(0, n).replace(/\s+\S*$/, '') + '…' : x; };
+  const text = [
+    failed.length ? `Terminado con ${failed.length} problema(s).` : 'Hecho.',
+    ...tasks.map(t => `**${t.title}** (${t.emp})${t.status === 'done' ? '' : ' — ' + (t.error || 'no se completó')}\n${clip(t.result, tasks.length > 1 ? 700 : 1600)}`),
+    files.length ? `Archivos: ${files.map(f => path.basename(f)).join(', ')}` : '',
+  ].filter(Boolean).join('\n\n');
+  update('goals', goalId, { status: failed.length && failed.length === tasks.length ? 'failed' : 'done', report: text, finished_at: now() });
+  insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text });
+  retireTemps(officeId, goalId);
+  log(officeId, { goal_id: goalId, employee_id: dir.id, kind: 'report', text: `Encargo terminado: ${goal.text.slice(0, 100)}` });
+  notify(officeId, { kind: 'done', title: failed.length ? 'Encargo terminado (con problemas)' : 'Encargo terminado', text: goal.text, employee_id: dir.id, goal_id: goalId });
 }
 
 async function reportGoal(officeId, goalId) {

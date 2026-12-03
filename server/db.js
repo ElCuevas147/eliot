@@ -142,6 +142,7 @@ addColumn('tasks', 'parent_id', 'INTEGER');
 addColumn('goals', 'pdf', 'TEXT');
 addColumn('goals', 'doc', 'TEXT');
 addColumn('usage', 'purpose', 'TEXT');
+addColumn('goals', 'needs_report', 'INTEGER DEFAULT 0');   // el jefe decide si hace falta informe/PDF
 addColumn('tasks', 'outputs', "TEXT DEFAULT '[]'");   // archivos creados o modificados por el empleado
 addColumn('goals', 'files', "TEXT DEFAULT '[]'");    // archivos creados por ELIOT al responder
 addColumn('messages', 'files', "TEXT DEFAULT '[]'"); // archivos creados en un chat directo   // para qué se usó: plan, reparto, trabajo, revision, informe, documento, chat   // documento para humanos (JSON) que va en el PDF                  // subtarea de un jefe de departamento

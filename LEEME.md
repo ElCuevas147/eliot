@@ -121,6 +121,7 @@ En **Más → Consumo** (o pulsando el indicador de estado de arriba) ves:
 - **Quién está usando IA ahora mismo** y con qué modelo.
 - **En qué se va el gasto**: ELIOT pensando, jefes repartiendo, trabajo de los agentes, revisiones, informes y chats.
 - **Modo de gasto**:
+  - **Ahorro (por defecto):** organizar, revisar y unir lo hace Haiku; las tareas, Haiku salvo las complejas.
   - **Normal.**
   - **Ahorro:** organizar, revisar y redactar pasan al modelo barato.
   - **Ahorro máximo:** todo lo que no sea "Importante" va con el modelo barato.
