@@ -1,0 +1,316 @@
+// Servidor de ELIOT. Solo escucha en este ordenador (127.0.0.1).
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { exec } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { db, DATA_DIR, DB_PATH, all, get, run, insert, update, getSetting, setSetting, parseJSON } from './db.js';
+import { addClient, changed, log } from './bus.js';
+import { detectAll, status as engineStatus, engines, DEFAULT_ROUTING } from './engines/index.js';
+import { seedOffice, TOOLS, INTEGRATIONS } from './seed.js';
+import * as work from './work.js';
+
+const PORT = Number(process.env.ELIOT_PORT || 4700);
+const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml', '.json': 'application/json', '.ico': 'image/x-icon', '.woff2': 'font/woff2' };
+
+// ---------- copias de seguridad ----------
+export function backup(label = 'auto') {
+  const dir = path.join(DATA_DIR, 'copias');
+  fs.mkdirSync(dir, { recursive: true });
+  const f = path.join(dir, `eliot-${new Date().toISOString().replace(/[:T]/g, '-').slice(0, 16)}-${label}.db`);
+  if (fs.existsSync(f)) fs.unlinkSync(f);
+  db.exec(`VACUUM INTO '${f.replace(/'/g, "''")}'`);
+  const files = fs.readdirSync(dir).filter(x => x.endsWith('-auto.db')).sort();
+  while (files.length > 14) fs.unlinkSync(path.join(dir, files.shift()));
+  return f;
+}
+
+// ---------- estado completo para la oficina ----------
+function usageSummary(officeId) {
+  const q = (where) => all(`SELECT engine, model, billing, COUNT(*) calls, SUM(cost_usd) cost, SUM(tokens_in) tin, SUM(tokens_out) tout FROM usage WHERE office_id=? ${where} GROUP BY engine, model, billing`, officeId);
+  return {
+    today: q("AND date(created_at)=date('now')"),
+    month: q("AND strftime('%Y-%m',created_at)=strftime('%Y-%m','now')"),
+    byEmployee: all(`SELECT e.name, u.employee_id, SUM(u.cost_usd) cost, COUNT(*) calls FROM usage u LEFT JOIN employees e ON e.id=u.employee_id WHERE u.office_id=? AND strftime('%Y-%m',u.created_at)=strftime('%Y-%m','now') GROUP BY u.employee_id ORDER BY cost DESC`, officeId),
+    byProject: all(`SELECT p.name, u.project_id, SUM(u.cost_usd) cost, COUNT(*) calls FROM usage u LEFT JOIN projects p ON p.id=u.project_id WHERE u.office_id=? AND strftime('%Y-%m',u.created_at)=strftime('%Y-%m','now') GROUP BY u.project_id ORDER BY cost DESC`, officeId),
+    byTask: all(`SELECT t.id, t.title, t.cost_usd cost, t.engine, t.model, e.name emp FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE t.office_id=? AND t.cost_usd>0 ORDER BY t.id DESC LIMIT 30`, officeId),
+    days: all(`SELECT date(created_at) d, SUM(cost_usd) cost, COUNT(*) calls FROM usage WHERE office_id=? AND created_at >= date('now','-30 day') GROUP BY d ORDER BY d`, officeId),
+  };
+}
+
+function snapshot(officeId) {
+  const office = get('SELECT * FROM offices WHERE id=?', officeId);
+  if (!office) return null;
+  return {
+    office,
+    settings: Object.fromEntries(all("SELECT key, value FROM settings WHERE office_id=? AND key NOT LIKE 'budget_warned_%'", officeId).map(r => [r.key, parseJSON(r.value, r.value)])),
+    departments: all('SELECT * FROM departments WHERE office_id=? ORDER BY sort, id', officeId),
+    employees: all('SELECT * FROM employees WHERE office_id=? ORDER BY is_director DESC, department_id, id', officeId)
+      .map(e => ({ ...e, tools: parseJSON(e.tools, []), approval_tools: parseJSON(e.approval_tools, []) })),
+    projects: all('SELECT * FROM projects WHERE office_id=? ORDER BY id', officeId),
+    goals: all('SELECT * FROM goals WHERE office_id=? ORDER BY id DESC LIMIT 40', officeId),
+    tasks: all(`SELECT * FROM tasks WHERE office_id=? AND (status NOT IN ('done','failed','cancelled') OR id IN (SELECT id FROM tasks WHERE office_id=? ORDER BY id DESC LIMIT 80)) ORDER BY id DESC`, officeId, officeId)
+      .map(t => ({ ...t, depends_on: parseJSON(t.depends_on, []), files: parseJSON(t.files, []), result: t.result ? t.result.slice(0, 600) : null })),
+    approvals: all("SELECT * FROM approvals WHERE office_id=? AND status='pending' ORDER BY id DESC", officeId),
+    activity: all('SELECT * FROM activity WHERE office_id=? ORDER BY id DESC LIMIT 120', officeId),
+    automations: all('SELECT * FROM automations WHERE office_id=? ORDER BY id', officeId),
+    usage: usageSummary(officeId),
+    engines: Object.values(engineStatus).map(s => ({ ...s, limits: engines[s.id].limits })),
+    tools: Object.entries(TOOLS).map(([k, v]) => ({ key: k, label: v.label })),
+    integrations: INTEGRATIONS,
+    defaults: { routing: DEFAULT_ROUTING },
+    dataDir: DATA_DIR,
+  };
+}
+
+// ---------- utilidades HTTP ----------
+function send(res, code, body) {
+  res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(body));
+}
+async function body(req) {
+  let s = '';
+  for await (const c of req) { s += c; if (s.length > 5e6) throw new Error('Demasiado grande'); }
+  return s ? JSON.parse(s) : {};
+}
+function recordChanges(officeId, entity, id, before, patch) {
+  for (const [k, v] of Object.entries(patch)) {
+    const old = before[k];
+    const nv = typeof v === 'object' && v !== null ? JSON.stringify(v) : v;
+    if (String(old ?? '') !== String(nv ?? '')) insert('changes', { office_id: officeId, entity, entity_id: id, field: k, old_value: old == null ? null : String(old), new_value: nv == null ? null : String(nv) });
+  }
+}
+const pick = (o, keys) => Object.fromEntries(keys.filter(k => o[k] !== undefined).map(k => [k, o[k]]));
+const EMP_FIELDS = ['name', 'role', 'specialty', 'personality', 'functions', 'instructions', 'objectives', 'color', 'avatar', 'tools', 'approval_tools', 'tier', 'engine_pref', 'model_override', 'department_id'];
+const PROJ_FIELDS = ['name', 'description', 'objectives', 'instructions', 'folder', 'budget_usd', 'status', 'color'];
+const AUTO_FIELDS = ['name', 'prompt', 'employee_id', 'project_id', 'schedule_kind', 'every_minutes', 'at_time', 'weekday', 'enabled'];
+const SETTING_KEYS = ['global_instructions', 'routing', 'concurrency', 'daily_budget_usd', 'task_timeout_min', 'max_tasks_per_goal', 'limit_threshold', 'owner_name'];
+
+function openFolder(p) {
+  const cmd = process.platform === 'win32' ? `explorer "${p}"` : process.platform === 'darwin' ? `open "${p}"` : `xdg-open "${p}"`;
+  exec(cmd);
+}
+
+// ---------- rutas ----------
+async function api(req, res, url) {
+  const m = req.method;
+  const p = url.pathname.replace(/\/+$/, '');
+  const officeId = Number(url.searchParams.get('office') || req.headers['x-office'] || 0);
+  const seg = p.split('/').slice(2); // tras /api
+  const id = Number(seg[1]);
+
+  if (p === '/api/events') {
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
+    res.write('retry: 2000\n\n');
+    return addClient(res);
+  }
+  if (p === '/api/bootstrap') return send(res, 200, { offices: all('SELECT * FROM offices ORDER BY id'), engines: Object.values(engineStatus), platform: process.platform, home: os.homedir(), user: os.userInfo().username });
+  if (p === '/api/offices' && m === 'POST') {
+    const b = await body(req);
+    if (!b.name) return send(res, 400, { error: 'Falta el nombre' });
+    const oid = seedOffice(b);
+    if (b.owner) setSetting(oid, 'owner_name', b.owner);
+    log(oid, { kind: 'info', text: `Oficina "${b.name}" creada` });
+    return send(res, 200, { id: oid });
+  }
+  if (p === '/api/folders') {
+    const dir = url.searchParams.get('dir') || os.homedir();
+    try {
+      const items = fs.readdirSync(dir, { withFileTypes: true }).filter(d => d.isDirectory() && !d.name.startsWith('.') && d.name !== 'node_modules')
+        .map(d => ({ name: d.name, path: path.join(dir, d.name) })).sort((a, b) => a.name.localeCompare(b.name));
+      const shortcuts = ['Desktop', 'Escritorio', 'Documents', 'Documentos', 'Projects', 'code'].map(n => path.join(os.homedir(), n)).filter(x => fs.existsSync(x));
+      return send(res, 200, { dir, parent: path.dirname(dir), items, shortcuts });
+    } catch (e) { return send(res, 400, { error: e.message }); }
+  }
+  if (p === '/api/engines/refresh' && m === 'POST') { await detectAll(); changed(); return send(res, 200, engineStatus); }
+  if (p === '/api/open-folder' && m === 'POST') { const b = await body(req); if (b.path && fs.existsSync(b.path)) openFolder(b.path); return send(res, 200, { ok: true }); }
+  if (p === '/api/file') {
+    const f = url.searchParams.get('path');
+    // solo se pueden leer entregables de ELIOT
+    if (!f || !f.includes('ELIOT-entregables') || !fs.existsSync(f)) return send(res, 404, { error: 'No encontrado' });
+    return send(res, 200, { path: f, content: fs.readFileSync(f, 'utf8').slice(0, 400000) });
+  }
+
+  if (!officeId || !get('SELECT id FROM offices WHERE id=?', officeId)) return send(res, 400, { error: 'Oficina no indicada' });
+  const own = (table, rid) => get(`SELECT * FROM ${table} WHERE id=? AND office_id=?`, rid, officeId);
+
+  if (p === '/api/state') return send(res, 200, snapshot(officeId));
+  if (p === '/api/settings' && m === 'PATCH') {
+    const b = await body(req);
+    for (const k of SETTING_KEYS) if (b[k] !== undefined) {
+      const old = getSetting(officeId, k);
+      setSetting(officeId, k, b[k]);
+      if (k === 'global_instructions' && old !== b[k]) insert('changes', { office_id: officeId, entity: 'office', entity_id: officeId, field: k, old_value: old, new_value: b[k] });
+    }
+    if (b.office_name) update('offices', officeId, { name: b.office_name });
+    changed(); return send(res, 200, { ok: true });
+  }
+  if (p === '/api/emergency' && m === 'POST') { const b = await body(req); work.emergencyStop(officeId, !!b.on); return send(res, 200, { ok: true }); }
+  if (p === '/api/backup' && m === 'POST') { const f = backup('manual'); log(officeId, { kind: 'info', text: 'Copia de seguridad creada' }); return send(res, 200, { file: f }); }
+  if (p === '/api/changes') return send(res, 200, all('SELECT * FROM changes WHERE office_id=? ORDER BY id DESC LIMIT 200', officeId));
+
+  // empleados
+  if (seg[0] === 'employees') {
+    if (!seg[1] && m === 'POST') {
+      const b = await body(req);
+      const eid = insert('employees', { office_id: officeId, ...pick(b, EMP_FIELDS), tools: b.tools || ['leer', 'escribir'] });
+      log(officeId, { employee_id: eid, kind: 'info', text: `Nuevo empleado: ${b.name}` });
+      return send(res, 200, { id: eid });
+    }
+    const emp = own('employees', id);
+    if (!emp) return send(res, 404, { error: 'Empleado no encontrado' });
+    if (!seg[2] && m === 'GET') {
+      return send(res, 200, { ...emp, tools: parseJSON(emp.tools, []), approval_tools: parseJSON(emp.approval_tools, []),
+        messages: all('SELECT * FROM messages WHERE employee_id=? AND goal_id IS NULL ORDER BY id DESC LIMIT 60', id).reverse(),
+        tasks: all('SELECT id, title, status, engine, model, cost_usd, created_at, finished_at, error, review, goal_id FROM tasks WHERE employee_id=? ORDER BY id DESC LIMIT 50', id),
+        knowledge: all('SELECT * FROM knowledge WHERE employee_id=? ORDER BY id DESC', id),
+        changes: all("SELECT * FROM changes WHERE entity='employee' AND entity_id=? ORDER BY id DESC LIMIT 50", id),
+        activity: all('SELECT * FROM activity WHERE employee_id=? ORDER BY id DESC LIMIT 60', id),
+        cost: get("SELECT COALESCE(SUM(cost_usd),0) c, COUNT(*) n FROM usage WHERE employee_id=? AND strftime('%Y-%m',created_at)=strftime('%Y-%m','now')", id),
+        stats: get("SELECT SUM(status='done') done, SUM(status='failed') failed, COUNT(*) total FROM tasks WHERE employee_id=?", id) });
+    }
+    if (!seg[2] && m === 'PATCH') {
+      const b = pick(await body(req), EMP_FIELDS);
+      recordChanges(officeId, 'employee', id, emp, b);
+      if (b.instructions !== undefined || b.personality !== undefined || b.functions !== undefined) b.session_id = null; // nueva personalidad → nueva conversación
+      update('employees', id, b);
+      changed(); return send(res, 200, { ok: true });
+    }
+    if (!seg[2] && m === 'DELETE') {
+      if (emp.is_director) return send(res, 400, { error: 'No se puede eliminar al director' });
+      work.stopEmployee(officeId, id);
+      run("UPDATE tasks SET status='cancelled', error='Empleado eliminado' WHERE employee_id=? AND status NOT IN ('done','failed','cancelled')", id);
+      run('DELETE FROM employees WHERE id=?', id);
+      log(officeId, { kind: 'info', text: `Empleado eliminado: ${emp.name}` });
+      return send(res, 200, { ok: true });
+    }
+    if (seg[2] === 'chat' && m === 'POST') {
+      const b = await body(req);
+      work.chat(officeId, id, b.text, b.project_id || null).catch(e => log(officeId, { employee_id: id, kind: 'error', text: e.message }));
+      return send(res, 200, { ok: true });
+    }
+    if (seg[2] === 'reset-chat' && m === 'POST') { update('employees', id, { session_id: null }); run('DELETE FROM messages WHERE employee_id=? AND goal_id IS NULL', id); changed(); return send(res, 200, { ok: true }); }
+    if (seg[2] === 'pause' && m === 'POST') { const b = await body(req); work.setPaused(officeId, id, !!b.paused); return send(res, 200, { ok: true }); }
+    if (seg[2] === 'stop' && m === 'POST') { work.stopEmployee(officeId, id); return send(res, 200, { ok: true }); }
+    if (seg[2] === 'knowledge' && m === 'POST') {
+      const b = await body(req);
+      insert('knowledge', { office_id: officeId, employee_id: id, title: b.title || 'Documento', content: String(b.content || '').slice(0, 200000) });
+      changed(); return send(res, 200, { ok: true });
+    }
+  }
+  if (seg[0] === 'knowledge' && m === 'DELETE') { run('DELETE FROM knowledge WHERE id=? AND office_id=?', id, officeId); changed(); return send(res, 200, { ok: true }); }
+
+  // encargos (objetivos para ELIOT)
+  if (seg[0] === 'goals') {
+    if (!seg[1] && m === 'POST') {
+      const b = await body(req);
+      if (!b.text?.trim()) return send(res, 400, { error: 'Escribe el encargo' });
+      return send(res, 200, { id: await work.createGoal(officeId, { text: b.text.trim(), project_id: b.project_id || null, importance: b.importance || 'normal' }) });
+    }
+    const g = own('goals', id);
+    if (!g) return send(res, 404, { error: 'Encargo no encontrado' });
+    if (!seg[2]) return send(res, 200, { ...g, plan: parseJSON(g.plan, null),
+      tasks: all('SELECT t.*, e.name emp FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE goal_id=? ORDER BY t.id', id).map(t => ({ ...t, files: parseJSON(t.files, []), depends_on: parseJSON(t.depends_on, []) })),
+      messages: all('SELECT * FROM messages WHERE goal_id=? ORDER BY id', id) });
+    if (seg[2] === 'answer' && m === 'POST') { const b = await body(req); work.answerGoal(officeId, id, b.text); return send(res, 200, { ok: true }); }
+    if (seg[2] === 'cancel' && m === 'POST') { work.cancelGoal(officeId, id); return send(res, 200, { ok: true }); }
+  }
+
+  // tareas directas
+  if (seg[0] === 'tasks') {
+    if (!seg[1] && m === 'POST') {
+      const b = await body(req);
+      const tid = insert('tasks', { office_id: officeId, title: b.title, description: b.description || b.title, employee_id: b.employee_id, project_id: b.project_id || null,
+        importance: b.importance || 'normal', needs_tools: b.needs_tools !== false, requires_approval: !!b.requires_approval, priority: b.priority || 2, deadline: b.deadline || null });
+      log(officeId, { task_id: tid, employee_id: b.employee_id, kind: 'task', text: `Tarea asignada: ${b.title}` });
+      work.tick(); return send(res, 200, { id: tid });
+    }
+    const t = own('tasks', id);
+    if (!t) return send(res, 404, { error: 'Tarea no encontrada' });
+    if (!seg[2]) return send(res, 200, { ...t, files: parseJSON(t.files, []), depends_on: parseJSON(t.depends_on, []) });
+    if (seg[2] === 'cancel') { work.cancelTask(officeId, id); return send(res, 200, { ok: true }); }
+    if (seg[2] === 'retry') { work.retryTask(officeId, id); return send(res, 200, { ok: true }); }
+  }
+
+  if (seg[0] === 'approvals' && m === 'POST') { const b = await body(req); work.decideApproval(officeId, id, !!b.approve, b.note || ''); return send(res, 200, { ok: true }); }
+
+  // proyectos
+  if (seg[0] === 'projects') {
+    if (!seg[1] && m === 'POST') {
+      const b = await body(req);
+      if (b.folder && !fs.existsSync(b.folder)) return send(res, 400, { error: 'Esa carpeta no existe en este ordenador' });
+      const pid = insert('projects', { office_id: officeId, ...pick(b, PROJ_FIELDS) });
+      log(officeId, { kind: 'info', text: `Proyecto creado: ${b.name}` });
+      return send(res, 200, { id: pid });
+    }
+    const pr = own('projects', id);
+    if (!pr) return send(res, 404, { error: 'Proyecto no encontrado' });
+    if (m === 'PATCH') { const b = pick(await body(req), PROJ_FIELDS); recordChanges(officeId, 'project', id, pr, b); update('projects', id, b); changed(); return send(res, 200, { ok: true }); }
+    if (m === 'DELETE') { run('DELETE FROM projects WHERE id=?', id); changed(); return send(res, 200, { ok: true }); }
+    if (seg[2] === 'open' && m === 'POST') { openFolder(work.workspaceFor(officeId, pr)); return send(res, 200, { ok: true }); }
+  }
+
+  // automatizaciones
+  if (seg[0] === 'automations') {
+    if (!seg[1] && m === 'POST') {
+      const b = pick(await body(req), AUTO_FIELDS);
+      const aid = insert('automations', { office_id: officeId, ...b });
+      update('automations', aid, { next_run: work.nextRun(get('SELECT * FROM automations WHERE id=?', aid)) });
+      changed(); return send(res, 200, { id: aid });
+    }
+    const a = own('automations', id);
+    if (!a) return send(res, 404, { error: 'No encontrada' });
+    if (m === 'PATCH') { const b = pick(await body(req), AUTO_FIELDS); update('automations', id, b); update('automations', id, { next_run: work.nextRun({ ...a, ...b }) }); changed(); return send(res, 200, { ok: true }); }
+    if (m === 'DELETE') { run('DELETE FROM automations WHERE id=?', id); changed(); return send(res, 200, { ok: true }); }
+    if (seg[2] === 'run' && m === 'POST') { update('automations', id, { next_run: new Date(0).toISOString() }); return send(res, 200, { ok: true }); }
+  }
+
+  if (seg[0] === 'departments') {
+    if (!seg[1] && m === 'POST') { const b = await body(req); const did = insert('departments', { office_id: officeId, name: b.name, color: b.color || '#64748b', description: b.description || '', key: 'custom', sort: 50 }); changed(); return send(res, 200, { id: did }); }
+    if (m === 'PATCH' && own('departments', id)) { update('departments', id, pick(await body(req), ['name', 'color', 'description'])); changed(); return send(res, 200, { ok: true }); }
+  }
+
+  return send(res, 404, { error: 'Ruta no encontrada' });
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  // Protección: solo peticiones dirigidas a este ordenador
+  const host = (req.headers.host || '').split(':')[0];
+  if (!['127.0.0.1', 'localhost'].includes(host)) { res.writeHead(403); return res.end('Solo acceso local'); }
+  if (req.method !== 'GET' && req.headers.origin && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.origin)) { res.writeHead(403); return res.end('Origen no permitido'); }
+  try {
+    if (url.pathname.startsWith('/api/')) return await api(req, res, url);
+    let f = path.normalize(path.join(PUBLIC, decodeURIComponent(url.pathname)));
+    if (!f.startsWith(PUBLIC)) { res.writeHead(403); return res.end(); }
+    if (!fs.existsSync(f) || fs.statSync(f).isDirectory()) f = path.join(PUBLIC, 'index.html');
+    res.writeHead(200, { 'content-type': MIME[path.extname(f)] || 'application/octet-stream', 'cache-control': 'no-cache' });
+    fs.createReadStream(f).pipe(res);
+  } catch (e) {
+    console.error(e);
+    if (!res.headersSent) send(res, 500, { error: e.message });
+  }
+});
+
+console.log('\n  ELIOT · tu oficina virtual de IA');
+console.log('  Datos de este ordenador:', DB_PATH);
+await detectAll();
+for (const s of Object.values(engineStatus)) console.log(`  ${s.available ? '✔' : '·'} ${s.label}: ${s.available ? s.version : s.note}`);
+try { backup('auto'); } catch (e) { console.log('  (copia de seguridad no creada: ' + e.message + ')'); }
+setInterval(() => { try { backup('auto'); } catch {} }, 24 * 3600 * 1000).unref();
+setInterval(() => detectAll().then(changed), 10 * 60 * 1000).unref();
+work.start();
+
+server.listen(PORT, '127.0.0.1', () => {
+  const link = `http://localhost:${PORT}`;
+  console.log(`\n  Abierto en ${link}\n  (cierra esta ventana para apagar ELIOT)\n`);
+  if (process.argv.includes('--open')) {
+    exec(process.platform === 'win32' ? `start "" "${link}"` : process.platform === 'darwin' ? `open ${link}` : `xdg-open ${link}`);
+  }
+});
+server.on('error', e => {
+  if (e.code === 'EADDRINUSE') { console.log(`\n  ELIOT ya está abierto en http://localhost:${PORT}`); exec(process.platform === 'win32' ? `start "" "http://localhost:${PORT}"` : process.platform === 'darwin' ? `open http://localhost:${PORT}` : ''); process.exit(0); }
+  throw e;
+});

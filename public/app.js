@@ -1,0 +1,665 @@
+// Interfaz de ELIOT. Todo lo que se muestra viene del servidor (datos reales).
+import { Office, STATUS } from './office.js';
+
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const money = n => (n || 0) < 0.01 && n > 0 ? '<0,01 $' : (n || 0).toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' $';
+const when = s => { if (!s) return ''; const d = new Date(s.includes('T') ? s : s.replace(' ', 'T') + 'Z'); return d.toLocaleString('es-ES', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }); };
+const hhmm = s => { const d = new Date(s.includes('T') ? s : s.replace(' ', 'T') + 'Z'); return d.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }); };
+const TASK_ST = { pending: 'En cola', awaiting_approval: 'Esperando tu OK', running: 'En marcha', reviewing: 'En revisión', done: 'Hecha', failed: 'Fallida', cancelled: 'Cancelada', paused: 'Pausada' };
+const GOAL_ST = { planning: 'Planificando', needs_info: 'ELIOT pregunta', running: 'En marcha', reporting: 'Preparando informe', done: 'Terminado', failed: 'Con problemas', cancelled: 'Cancelado' };
+const TIER = { auto: 'Automático (según la tarea)', low: 'Sencillo (lo más barato)', normal: 'Normal', critical: 'Importante (el mejor modelo)' };
+const IMPORTANCE = { low: 'Sencilla', normal: 'Normal', critical: 'Importante' };
+
+let officeId = Number(localStorage.getItem('eliot.office') || 0);
+let S = null;            // estado actual
+let tab = 'director';
+let drawerEmp = null, drawerTab = 'chat', drawerData = null;
+let office;
+
+// ---------- API ----------
+async function api(path, opts = {}) {
+  const sep = path.includes('?') ? '&' : '?';
+  const r = await fetch(`/api/${path}${officeId ? sep + 'office=' + officeId : ''}`, {
+    method: opts.method || (opts.body ? 'POST' : 'GET'),
+    headers: { 'content-type': 'application/json' },
+    body: opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || 'Error');
+  return j;
+}
+const post = (p, body = {}) => api(p, { method: 'POST', body });
+const patch = (p, body) => api(p, { method: 'PATCH', body });
+const del = p => api(p, { method: 'DELETE' });
+
+function toast(text, err = false, onClick) {
+  const t = document.createElement('div');
+  t.className = 'toast' + (err ? ' err' : ''); t.innerHTML = text;
+  t.onclick = () => { onClick?.(); t.remove(); };
+  $('#toasts').append(t); setTimeout(() => t.remove(), 6000);
+}
+function ding() {
+  try { const a = new AudioContext(), o = a.createOscillator(), g = a.createGain(); o.connect(g); g.connect(a.destination);
+    o.frequency.value = 880; g.gain.setValueAtTime(.08, a.currentTime); g.gain.exponentialRampToValueAtTime(.0001, a.currentTime + .5); o.start(); o.stop(a.currentTime + .5); } catch {}
+}
+
+// ---------- markdown mínimo ----------
+function md(src = '') {
+  let h = esc(src);
+  h = h.replace(/```([\s\S]*?)```/g, (_, c) => `<pre><code>${c}</code></pre>`);
+  h = h.replace(/^### (.*)$/gm, '<h3>$1</h3>').replace(/^## (.*)$/gm, '<h2>$1</h2>').replace(/^# (.*)$/gm, '<h1>$1</h1>');
+  h = h.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>').replace(/_([^_\n]+)_/g, '<i>$1</i>');
+  h = h.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  h = h.replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  h = h.replace(/^(?:\s*[-*•] .*(?:\n|$))+/gm, m => '<ul>' + m.trim().split('\n').map(l => `<li>${l.replace(/^\s*[-*•] /, '')}</li>`).join('') + '</ul>');
+  h = h.replace(/^(?:\s*\d+\. .*(?:\n|$))+/gm, m => '<ol>' + m.trim().split('\n').map(l => `<li>${l.replace(/^\s*\d+\. /, '')}</li>`).join('') + '</ol>');
+  h = h.replace(/^(\|.*\|)\n\|[-:| ]+\|\n((?:\|.*\|\n?)*)/gm, (_, head, rows) => {
+    const cells = r => r.split('|').slice(1, -1).map(c => c.trim());
+    return `<table><tr>${cells(head).map(c => `<th>${c}</th>`).join('')}</tr>${rows.trim().split('\n').map(r => `<tr>${cells(r).map(c => `<td>${c}</td>`).join('')}</tr>`).join('')}</table>`;
+  });
+  return h.replace(/\n{2,}/g, '<br><br>').replace(/(?<!>)\n(?!<)/g, '<br>');
+}
+
+// ---------- arranque ----------
+async function boot() {
+  office = new Office($('#office'), { onSelect: e => openDrawer(e.id), onSelectDirector: e => { switchTab('director'); openDrawer(e.id); } });
+  const b = await api('bootstrap');
+  if (!b.offices.length) return wizard(b);
+  if (!b.offices.find(o => o.id === officeId)) officeId = b.offices[0].id;
+  localStorage.setItem('eliot.office', officeId);
+  await refresh();
+  connect();
+  if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
+}
+
+let refreshing = null, again = false;
+async function refresh() {
+  if (refreshing) { again = true; return refreshing; }
+  refreshing = (async () => {
+    try { S = await api('state'); render(); } catch (e) { console.error(e); }
+    refreshing = null;
+    if (again) { again = false; refresh(); }
+  })();
+  return refreshing;
+}
+
+function connect() {
+  const es = new EventSource('/api/events');
+  es.addEventListener('changed', () => refresh());
+  es.addEventListener('activity', ev => {
+    const a = JSON.parse(ev.data);
+    if (a.office_id !== officeId) return;
+    if (a.employee_id) office.pulse(a.employee_id);
+    if (['approval', 'question'].includes(a.kind)) { toast('🔴 ' + esc(a.text), true, () => switchTab('control')); ding(); }
+    if (a.kind === 'error') toast('⚠️ ' + esc(a.text), true);
+  });
+  es.addEventListener('notify', ev => {
+    const n = JSON.parse(ev.data);
+    toast(`📋 <b>${esc(n.title)}</b><br>${esc(n.text)}`, false, () => switchTab('director'));
+    ding();
+    if (Notification.permission === 'granted') new Notification('ELIOT · ' + n.title, { body: n.text });
+  });
+  es.addEventListener('employee', ev => {
+    const e = JSON.parse(ev.data);
+    const emp = S?.employees.find(x => x.id === e.id);
+    if (emp) { emp.status = e.status; emp.status_detail = e.detail; office.setState(S); }
+    if (drawerEmp === e.id) renderDrawerHeader();
+  });
+}
+
+// ---------- render general ----------
+function render() {
+  if (!S) return;
+  $('#officeName').textContent = S.office.name;
+  office.setState(S);
+  const working = S.employees.filter(e => ['working', 'thinking', 'collaborating', 'reviewing'].includes(e.status)).length;
+  const queued = S.tasks.filter(t => t.status === 'pending').length;
+  const need = S.approvals.length;
+  const today = S.usage.today.reduce((s, u) => s + (u.cost || 0), 0);
+  $('#chips').innerHTML = `
+    <span class="chip ${working ? 'on' : ''}"><span class="dot"></span><b>${working}</b> trabajando</span>
+    <span class="chip"><b>${queued}</b> en cola</span>
+    <span class="chip ${need ? 'warn' : ''}" style="cursor:pointer" data-action="tab" data-tab="control"><span class="dot"></span><b>${need}</b> te necesitan</span>
+    <span class="chip" title="Coste equivalente de hoy (con suscripción no se cobra aparte)">Hoy <b>${money(today)}</b></span>`;
+  $('#engineChips').innerHTML = S.engines.map(e => {
+    const u = e.limits?.utilization;
+    return `<span class="chip ${e.available ? 'on' : ''}" title="${esc(e.note)}"><span class="dot"></span>${esc(e.label.split(' (')[0])}${u != null ? ` <b>${Math.round(u * 100)}%</b>` : ''}</span>`;
+  }).join('');
+  $('#badgeControl').textContent = need || '';
+  const stopped = !!S.settings.emergency_stop;
+  $('#emergencyBanner').classList.toggle('hidden', !stopped);
+  $('#stopAll').classList.toggle('hidden', stopped);
+  const sel = $('#projectFocus'), cur = sel.value;
+  sel.innerHTML = '<option value="">Todos los proyectos</option>' + S.projects.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
+  sel.value = cur;
+  $('#legend').innerHTML = Object.entries(STATUS).filter(([k]) => k !== 'offline').map(([, v]) => `<span><i style="background:${v.color}"></i>${v.label}</span>`).join('');
+  renderPanel(false);
+  if (drawerEmp) { renderDrawerHeader(); if (['chat', 'work'].includes(drawerTab)) loadDrawer(false); }
+}
+
+// Los paneles tienen partes fijas (formularios) y partes vivas (listas) para no borrar lo que escribes.
+function switchTab(t) {
+  tab = t;
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.tab === t));
+  renderPanel(true);
+}
+function renderPanel(full) {
+  const P = $('#panel');
+  if (full || !P.dataset.tab || P.dataset.tab !== tab) { P.dataset.tab = tab; P.innerHTML = (SKELETON[tab] || (() => ''))(); }
+  LIVE[tab]?.();
+}
+
+const projectOptions = (sel = '', none = 'Sin proyecto concreto') => `<option value="">${none}</option>` + (S?.projects || []).map(p => `<option value="${p.id}" ${String(sel) === String(p.id) ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
+const empOptions = (sel = '', withDirector = true) => (S?.employees || []).filter(e => withDirector || !e.is_director).map(e => `<option value="${e.id}" ${String(sel) === String(e.id) ? 'selected' : ''}>${esc(e.name)} · ${esc(e.role || '')}</option>`).join('');
+const empName = id => S?.employees.find(e => e.id === id)?.name || '—';
+
+const SKELETON = {
+  director: () => `
+    <h2>Despacho de ELIOT</h2>
+    <p class="muted small">Cuéntale a ELIOT lo que quieres conseguir. Él lo divide en tareas, elige a quién se las da y qué IA usa cada uno (la más barata que sirva), revisa el trabajo y te presenta un informe.</p>
+    <div class="card compose">
+      <textarea id="goalText" placeholder="Ej.: Prepara una campaña para conseguir nuevos comercios para Tarjeta Local"></textarea>
+      <div class="row" style="margin-top:8px">
+        <select id="goalProject" class="grow">${projectOptions()}</select>
+        <select id="goalImportance" title="Importante = usa el mejor modelo (Opus)"><option value="normal">Normal</option><option value="critical">Importante ⭐</option></select>
+        <button class="btn gold" data-action="send-goal">Encargar</button>
+      </div>
+    </div>
+    <h2>Encargos</h2><div id="goalList"></div>`,
+  control: () => `
+    <div id="approvalList"></div>
+    <h2>Tareas</h2>
+    <div class="row between" style="margin-bottom:8px">
+      <div class="pill-row" id="taskFilter">
+        <button data-f="active" class="on">Activas</button><button data-f="done">Terminadas</button><button data-f="failed">Con problemas</button><button data-f="all">Todas</button>
+      </div>
+      <button class="btn sm" data-action="new-task">＋ Tarea directa</button>
+    </div>
+    <div class="card" id="taskList"></div>`,
+  activity: () => `<h2>Actividad en directo</h2><div class="log" id="activityLog"></div>`,
+  costs: () => `<div id="costView"></div>`,
+  projects: () => `<div class="row between"><h2>Proyectos</h2><button class="btn sm gold" data-action="new-project">＋ Nuevo proyecto</button></div>
+    <p class="muted small">Cada proyecto puede apuntar a una carpeta real de este ordenador. Los empleados trabajan dentro de ella y dejan sus entregables en <code>ELIOT-entregables/</code>.</p><div id="projectList"></div>`,
+  automations: () => `<div class="row between"><h2>Automatizaciones</h2><button class="btn sm gold" data-action="new-automation">＋ Nueva</button></div>
+    <p class="muted small">Trabajo programado (informes, revisiones, recordatorios). <b>Solo se ejecutan mientras ELIOT está abierto</b> en este ordenador; si estaba apagado, se hacen al volver a abrirlo.</p><div id="autoList"></div>`,
+  settings: () => settingsSkeleton(),
+};
+
+const LIVE = {
+  director() {
+    const L = $('#goalList'); if (!L) return;
+    if (!S.goals.length) { L.innerHTML = `<div class="empty">Aún no hay encargos. Escribe arriba lo que quieres conseguir.</div>`; return; }
+    L.innerHTML = S.goals.map(g => {
+      const ts = S.tasks.filter(t => t.goal_id === g.id);
+      const done = ts.filter(t => ['done', 'failed', 'cancelled'].includes(t.status)).length;
+      const proj = S.projects.find(p => p.id === g.project_id);
+      return `<div class="card ${g.status === 'needs_info' ? 'alert' : ''}">
+        <div class="row between"><span class="badge s-${g.status}">${GOAL_ST[g.status] || g.status}</span><span class="faint small">${when(g.created_at)}${g.source === 'automation' ? ' · ⏰' : ''}</span></div>
+        <div style="margin:6px 0">${esc(g.text)}</div>
+        <div class="small muted">${proj ? '📁 ' + esc(proj.name) + ' · ' : ''}${g.importance === 'critical' ? '⭐ Importante · ' : ''}${ts.length ? `${done}/${ts.length} tareas` : ''}</div>
+        ${ts.length ? `<div class="progress"><i style="width:${Math.round(done / ts.length * 100)}%"></i></div>` : ''}
+        ${g.status === 'needs_info' ? `<div class="row" style="margin-top:8px"><input type="text" class="grow" id="ans${g.id}" placeholder="Responde a ELIOT…"><button class="btn gold sm" data-action="answer-goal" data-id="${g.id}">Responder</button></div>` : ''}
+        <div class="row" style="margin-top:8px"><button class="btn sm" data-action="view-goal" data-id="${g.id}">${g.report ? '📋 Ver informe' : 'Ver detalle'}</button>
+        ${['planning', 'running', 'needs_info'].includes(g.status) ? `<button class="btn sm ghost" data-action="cancel-goal" data-id="${g.id}">Cancelar</button>` : ''}</div>
+      </div>`;
+    }).join('');
+  },
+  control() {
+    const A = $('#approvalList'); if (!A) return;
+    A.innerHTML = S.approvals.length ? `<h2>Te necesitan (${S.approvals.length})</h2>` + S.approvals.map(a => `
+      <div class="card alert">
+        <div class="row between"><b>${esc(a.title)}</b><span class="faint small">${when(a.created_at)}</span></div>
+        ${a.detail ? `<div class="small muted" style="margin:6px 0;white-space:pre-wrap">${esc(a.detail).slice(0, 600)}</div>` : ''}
+        ${a.kind === 'task' ? `<div class="row"><input type="text" class="grow" id="note${a.id}" placeholder="Nota opcional"><button class="btn gold sm" data-action="approve" data-id="${a.id}">✔ Autorizar</button><button class="btn sm danger" data-action="reject" data-id="${a.id}">✖ Rechazar</button></div>` : ''}
+        ${a.kind === 'question' ? `<button class="btn sm gold" data-action="tab" data-tab="director">Responder a ELIOT</button>` : ''}
+        ${a.kind === 'report' ? `<div class="row"><button class="btn sm gold" data-action="view-goal" data-id="${a.goal_id}">📋 Ver informe</button><button class="btn sm" data-action="approve" data-id="${a.id}">✔ Visto, está bien</button><button class="btn sm" data-action="report-changes" data-id="${a.id}">✏️ Pedir cambios</button></div>` : ''}
+      </div>`).join('') : '';
+    const f = document.querySelector('#taskFilter .on')?.dataset.f || 'active';
+    const list = S.tasks.filter(t => f === 'all' || (f === 'active' && !['done', 'failed', 'cancelled'].includes(t.status)) || (f === 'done' && t.status === 'done') || (f === 'failed' && ['failed', 'cancelled'].includes(t.status)));
+    $('#taskList').innerHTML = list.length ? list.map(taskRow).join('') : `<div class="empty">Nada por aquí.</div>`;
+  },
+  activity() {
+    const L = $('#activityLog'); if (!L) return;
+    L.innerHTML = S.activity.map(a => `<div class="k-${a.kind}"><time>${hhmm(a.created_at)}</time><span>${esc(a.text)}</span></div>`).join('') || '<div class="empty">Sin actividad todavía.</div>';
+  },
+  costs() { const C = $('#costView'); if (C) C.innerHTML = costsView(); },
+  projects() {
+    const L = $('#projectList'); if (!L) return;
+    L.innerHTML = S.projects.map(p => {
+      const active = S.tasks.filter(t => t.project_id === p.id && !['done', 'failed', 'cancelled'].includes(t.status)).length;
+      const cost = S.usage.byProject.find(x => x.project_id === p.id)?.cost || 0;
+      return `<div class="card"><div class="row between"><b>📁 ${esc(p.name)}</b><span class="small muted">${active} activas · ${money(cost)} este mes</span></div>
+        <div class="small muted" style="margin:4px 0">${esc(p.description || '')}</div>
+        <div class="small faint">${p.folder ? esc(p.folder) : 'Carpeta automática en ~/ELIOT-proyectos'}</div>
+        <div class="row" style="margin-top:8px"><button class="btn sm gold" data-action="goal-for-project" data-id="${p.id}">Encargar algo</button><button class="btn sm" data-action="open-project" data-id="${p.id}">Abrir carpeta</button><button class="btn sm" data-action="edit-project" data-id="${p.id}">Editar</button><button class="btn sm ghost" data-action="focus-project" data-id="${p.id}">Ver en la oficina</button></div></div>`;
+    }).join('') || '<div class="empty">Aún no hay proyectos.</div>';
+  },
+  automations() {
+    const L = $('#autoList'); if (!L) return;
+    const sched = a => a.schedule_kind === 'every' ? `Cada ${a.every_minutes} min` : a.schedule_kind === 'weekly' ? `Cada ${['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'][a.weekday ?? 1]} a las ${a.at_time}` : `Cada día a las ${a.at_time}`;
+    L.innerHTML = S.automations.map(a => `<div class="card"><div class="row between"><b>${a.enabled ? '🟢' : '⚪'} ${esc(a.name)}</b><span class="small muted">${sched(a)}</span></div>
+      <div class="small muted" style="margin:4px 0">${a.employee_id ? empName(a.employee_id) : 'ELIOT'} · ${esc(a.prompt).slice(0, 160)}</div>
+      <div class="small faint">Próxima: ${a.next_run ? when(a.next_run) : '—'}${a.last_run ? ' · Última: ' + when(a.last_run) : ''}</div>
+      <div class="row" style="margin-top:8px"><button class="btn sm" data-action="toggle-auto" data-id="${a.id}">${a.enabled ? 'Pausar' : 'Activar'}</button><button class="btn sm" data-action="run-auto" data-id="${a.id}">Ejecutar ahora</button><button class="btn sm" data-action="edit-auto" data-id="${a.id}">Editar</button><button class="btn sm ghost" data-action="del-auto" data-id="${a.id}">Eliminar</button></div></div>`).join('') || '<div class="empty">No hay automatizaciones.</div>';
+  },
+  settings() { const E = $('#engineList'); if (E) E.innerHTML = enginesView(); },
+};
+
+function taskRow(t) {
+  return `<div class="task">
+    <div class="t">${esc(t.title)}</div><span class="badge s-${t.status}">${TASK_ST[t.status] || t.status}</span>
+    <div class="meta"><span>👤 ${esc(empName(t.employee_id))}</span><span>${IMPORTANCE[t.importance] || ''}</span>${t.engine ? `<span>🤖 ${esc(t.engine)} ${esc(t.model || '')}</span>` : ''}${t.cost_usd ? `<span>${money(t.cost_usd)}</span>` : ''}${t.attempts > 1 ? `<span>intento ${t.attempts}</span>` : ''}<span>${when(t.created_at)}</span></div>
+    ${t.error && t.status !== 'done' ? `<div class="meta k-error">${esc(t.error).slice(0, 200)}</div>` : ''}
+    <div class="meta">
+      <a href="#" data-action="view-task" data-id="${t.id}">Ver</a>
+      ${['pending', 'running', 'awaiting_approval', 'reviewing'].includes(t.status) ? `<a href="#" data-action="cancel-task" data-id="${t.id}">Detener</a>` : ''}
+      ${['failed', 'cancelled'].includes(t.status) ? `<a href="#" data-action="retry-task" data-id="${t.id}">Reintentar</a>` : ''}
+    </div></div>`;
+}
+
+// ---------- gastos ----------
+function costsView() {
+  const sum = arr => arr.reduce((s, u) => s + (u.cost || 0), 0);
+  const calls = arr => arr.reduce((s, u) => s + (u.calls || 0), 0);
+  const BILL = { subscription: 'Suscripción', api: 'API (pago por uso)', free: 'Gratis (local)' };
+  const claude = S.engines.find(e => e.id === 'claude');
+  const u = claude?.limits?.utilization;
+  const maxDay = Math.max(0.0001, ...S.usage.days.map(d => d.cost || 0));
+  return `
+    <h2>Gastos y consumo</h2>
+    <div class="stats">
+      <div class="stat"><div class="v">${money(sum(S.usage.today))}</div><div class="l">Hoy (${calls(S.usage.today)} llamadas)</div></div>
+      <div class="stat"><div class="v">${money(sum(S.usage.month))}</div><div class="l">Este mes</div></div>
+      <div class="stat"><div class="v">${S.settings.daily_budget_usd ? money(S.settings.daily_budget_usd) : '—'}</div><div class="l">Límite diario</div></div>
+    </div>
+    <div class="card small">
+      <b>Cómo leer esto.</b> Las cifras son el <b>coste equivalente</b> que informa cada IA. Si usas tu <b>suscripción</b> (Claude Pro/Max, ChatGPT Plus/Pro) no te cobran esa cantidad: lo que gastas es parte del <b>límite de uso de tu plan</b>. Solo se pagaría dinero real con una <b>API de pago</b>, y ELIOT no la activa sin tu permiso. Los modelos locales son gratis (solo electricidad).
+      ${u != null ? `<div style="margin-top:10px">Límite de tu plan de Claude (ventana de 5 h): <b>${Math.round(u * 100)}%</b> usado${claude.limits.resetsAt ? ` · se renueva a las ${new Date(claude.limits.resetsAt * 1000).toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' })}` : ''}</div><div class="meter ${u > .8 ? 'high' : ''}"><i style="width:${Math.min(100, u * 100)}%"></i></div><div class="faint" style="margin-top:4px">Cuando se acerca al ${Math.round((S.settings.limit_threshold || .92) * 100)}%, ELIOT pasa el trabajo a otra IA disponible.</div>` : ''}
+    </div>
+    <h3>Últimos 30 días</h3>
+    <div style="display:flex;align-items:flex-end;gap:2px;height:70px;border-bottom:1px solid var(--line)">${S.usage.days.map(d => `<div title="${d.d}: ${money(d.cost)}" style="flex:1;background:var(--gold-d);height:${Math.max(2, (d.cost || 0) / maxDay * 100)}%;border-radius:2px 2px 0 0"></div>`).join('') || '<span class="faint small">Sin datos</span>'}</div>
+    <h3>Por IA y modelo (este mes)</h3>
+    <table><tr><th>IA</th><th>Modelo</th><th>Tipo</th><th class="num">Llamadas</th><th class="num">Coste</th></tr>
+    ${S.usage.month.map(u => `<tr><td>${esc(u.engine)}</td><td>${esc(u.model)}</td><td>${BILL[u.billing] || u.billing}</td><td class="num">${u.calls}</td><td class="num">${money(u.cost)}</td></tr>`).join('') || '<tr><td colspan=5 class="faint">Sin consumo</td></tr>'}</table>
+    <h3>Por empleado (este mes)</h3>
+    <table>${S.usage.byEmployee.map(u => `<tr><td>${esc(u.name || 'Sistema')}</td><td class="num">${u.calls} llamadas</td><td class="num">${money(u.cost)}</td></tr>`).join('') || '<tr><td class="faint">Sin datos</td></tr>'}</table>
+    <h3>Por proyecto (este mes)</h3>
+    <table>${S.usage.byProject.map(u => `<tr><td>${esc(u.name || 'Sin proyecto')}</td><td class="num">${u.calls} llamadas</td><td class="num">${money(u.cost)}</td></tr>`).join('') || '<tr><td class="faint">Sin datos</td></tr>'}</table>
+    <h3>Por tarea (últimas)</h3>
+    <table>${S.usage.byTask.map(t => `<tr><td>${esc(t.title).slice(0, 50)}</td><td>${esc(t.emp || '')}</td><td>${esc(t.engine || '')} ${esc(t.model || '')}</td><td class="num">${money(t.cost)}</td></tr>`).join('') || '<tr><td class="faint">Sin datos</td></tr>'}</table>
+    <h3>Costes fijos</h3>
+    <div class="small muted">ELIOT es software propio y local: 0 €. Suscripciones de IA: las que ya tengas. Sin alojamiento mientras funcione en tu ordenador. Si algún día lo llevas a un servidor para que trabaje 24 h, habría un coste de alojamiento aparte (ELIOT te lo consultará antes).</div>`;
+}
+
+// ---------- ajustes ----------
+function enginesView() {
+  const HOW = {
+    claude: 'Instala Claude Code desde <b>claude.com/claude-code</b>, abre una terminal, escribe <code>claude</code> e inicia sesión con tu cuenta.',
+    codex: 'Para usar tu cuenta de <b>ChatGPT</b>: instala Codex (<code>npm i -g @openai/codex</code>) y ejecuta <code>codex login</code>.',
+    ollama: 'Modelos gratis en tu ordenador: instala <b>ollama.com</b> y descarga un modelo, por ejemplo <code>ollama pull qwen2.5:7b</code>. Solo redactan texto; no navegan ni tocan archivos.',
+  };
+  return S.engines.map(e => `<div class="card engine-card"><span style="font-size:20px">${e.available ? '🟢' : '⚪'}</span>
+    <div><b>${esc(e.label)}</b> <span class="small faint">${esc(e.version || '')}</span><div class="small muted">${e.available ? esc(e.note) : HOW[e.id] || esc(e.note)}</div>
+    ${e.available && e.models?.length ? `<div class="small faint">Modelos: ${e.models.map(m => esc(m.label)).join(', ')}</div>` : ''}</div>
+    <span class="small muted">${e.billing === 'free' ? 'Gratis' : 'Tu plan'}</span></div>`).join('');
+}
+function settingsSkeleton() {
+  const st = S.settings, r = st.routing || S.defaults.routing;
+  return `
+    <h2>Inteligencias artificiales</h2>
+    <p class="muted small">ELIOT usa las IA que tenga <b>este ordenador</b>, cada una con su propia cuenta. Nada se comparte con otros ordenadores.</p>
+    <div id="engineList"></div><button class="btn sm" data-action="refresh-engines">🔄 Volver a detectar</button>
+    <h2>Ahorro: qué IA usa cada tipo de tarea</h2>
+    <p class="muted small">Orden de preferencia (la primera disponible gana). Formato: <code>motor:modelo</code>. Motores: <code>claude</code> (haiku, sonnet, opus), <code>codex</code>, <code>ollama</code>.</p>
+    ${['low', 'normal', 'critical'].map(k => `<div class="field"><label>${IMPORTANCE[k]}</label><input type="text" id="route_${k}" value="${esc((r[k] || []).join(', '))}"></div>`).join('')}
+    <div class="row"><div class="field grow"><label>Cambiar de IA al llegar al % del plan</label><input type="number" id="set_limit" min="50" max="100" value="${Math.round((st.limit_threshold || .92) * 100)}"></div>
+    <div class="field grow"><label>Empleados trabajando a la vez</label><input type="number" id="set_conc" min="1" max="10" value="${st.concurrency || 2}"></div></div>
+    <div class="row"><div class="field grow"><label>Tiempo máximo por tarea (min)</label><input type="number" id="set_timeout" min="2" max="180" value="${st.task_timeout_min || 20}"></div>
+    <div class="field grow"><label>Máx. tareas por encargo</label><input type="number" id="set_maxtasks" min="1" max="20" value="${st.max_tasks_per_goal || 8}"></div></div>
+    <div class="field"><label>Límite de coste equivalente al día ($, 0 = sin límite)</label><input type="number" id="set_budget" min="0" step="0.5" value="${st.daily_budget_usd || 0}"><small>Al alcanzarlo, las tareas esperan. Útil para no agotar el plan.</small></div>
+    <h2>Instrucciones generales</h2>
+    <div class="field"><textarea id="set_global" rows="8">${esc(st.global_instructions || '')}</textarea><small>Se aplican a todos los empleados. Los cambios quedan registrados.</small></div>
+    <div class="field"><label>Nombre de la oficina</label><input type="text" id="set_name" value="${esc(S.office.name)}"></div>
+    <button class="btn gold" data-action="save-settings">Guardar ajustes</button>
+    <h2>Equipo</h2>
+    <div class="row"><button class="btn sm gold" data-action="new-employee">＋ Contratar empleado</button><button class="btn sm" data-action="new-department">＋ Nuevo departamento</button></div>
+    <h2>Conexiones externas</h2>
+    ${S.integrations.map(i => `<div class="card small"><b>${esc(i.label)}</b> <span class="badge ${i.state === 'bloqueado' ? 's-failed' : 's-pending'}">${i.state === 'bloqueado' ? 'Bloqueado' : 'Pendiente de configurar'}</span><div class="muted">${esc(i.note)}</div></div>`).join('')}
+    <h2>Seguridad y datos</h2>
+    <div class="small muted">Datos guardados en <code>${esc(S.dataDir)}</code>. Copia automática diaria (se guardan 14).</div>
+    <div class="row" style="margin-top:8px"><button class="btn sm" data-action="backup">💾 Copia ahora</button><button class="btn sm" data-action="changes">🕓 Historial de cambios</button></div>
+    <h2>Oficinas</h2>
+    <p class="muted small">Puedes tener varias oficinas separadas en este ordenador (por ejemplo, una para cada cliente de Elliot Manager). Sus datos no se mezclan.</p>
+    <div class="row"><select id="officeSwitch"></select><button class="btn sm" data-action="switch-office">Cambiar</button><button class="btn sm" data-action="new-office">＋ Nueva oficina</button></div>`;
+}
+
+// ---------- ficha del empleado ----------
+async function openDrawer(id, t) {
+  drawerEmp = id; if (t) drawerTab = t; else if (!drawerTab) drawerTab = 'chat';
+  office.selected = id;
+  $('#drawer').classList.remove('hidden');
+  $('#drawer').innerHTML = `<header id="dHead"></header><nav class="tabs" id="dTabs">
+    ${[['chat', '💬 Hablar'], ['work', '📋 Trabajo'], ['profile', '🪪 Ficha'], ['ai', '🤖 IA y permisos'], ['knowledge', '📚 Conocimientos'], ['history', '🕓 Historial']].map(([k, l]) => `<button data-dtab="${k}" class="${k === drawerTab ? 'active' : ''}">${l}</button>`).join('')}
+    </nav><div class="body" id="dBody"></div>`;
+  renderDrawerHeader();
+  await loadDrawer(true);
+}
+function closeDrawer() { drawerEmp = null; office.selected = null; $('#drawer').classList.add('hidden'); }
+function renderDrawerHeader() {
+  const e = S.employees.find(x => x.id === drawerEmp); if (!e) return closeDrawer();
+  const st = STATUS[e.status] || STATUS.idle;
+  const dept = S.departments.find(d => d.id === e.department_id);
+  $('#dHead').innerHTML = `<div class="avatar" style="background:${esc(e.color || '#64748b')}"></div>
+    <div class="grow"><div style="font-weight:700;font-size:16px">${esc(e.name)} ${e.is_director ? '👑' : ''}</div>
+    <div class="small muted">${esc(e.role || '')}${dept ? ' · ' + esc(dept.name) : ''}</div>
+    <div class="small" style="color:${st.color}">● ${st.label}${e.status_detail ? ' — ' + esc(e.status_detail).slice(0, 70) : ''}</div></div>
+    <div class="row" style="flex-direction:column;align-items:flex-end;gap:4px">
+      <div class="row"><button class="btn sm" data-action="emp-task">＋ Tarea</button>
+      <button class="btn sm" data-action="emp-pause">${e.paused ? '▶ Reanudar' : '⏸ Pausar'}</button>
+      <button class="btn sm danger" data-action="emp-stop" title="Detiene lo que esté haciendo ahora">■ Detener</button></div>
+      <button class="btn sm ghost" data-action="close-drawer">Cerrar ✕</button></div>`;
+}
+async function loadDrawer(full) {
+  if (!drawerEmp) return;
+  drawerData = await api(`employees/${drawerEmp}`);
+  const B = $('#dBody'); if (!B) return;
+  const d = drawerData;
+  if (drawerTab === 'chat') {
+    if (full || !$('#chatLog')) {
+      B.innerHTML = `<div class="chat" id="chatLog"></div>
+        <div class="card compose" style="margin-top:12px"><textarea id="chatText" placeholder="Escribe a ${esc(d.name)}… (Ctrl/⌘+Enter para enviar)"></textarea>
+        <div class="row" style="margin-top:6px"><select id="chatProject" class="grow">${projectOptions('', 'Sin proyecto (carpeta general)')}</select><button class="btn sm ghost" data-action="reset-chat">Nueva conversación</button><button class="btn gold" data-action="send-chat">Enviar</button></div>
+        <div class="small faint" style="margin-top:6px">Hablar directamente usa la IA que le toque según su nivel (${TIER[d.tier] || d.tier}). Para trabajos de varios pasos, mejor encárgaselo a ELIOT o dale una tarea.</div></div>`;
+    }
+    const busy = ['thinking', 'working'].includes(S.employees.find(e => e.id === d.id)?.status) && d.messages.at(-1)?.role === 'owner';
+    $('#chatLog').innerHTML = (d.messages.length ? d.messages.map(m => `<div class="msg ${m.role}"><div class="who">${m.role === 'owner' ? 'Tú' : esc(d.name)} · ${hhmm(m.created_at)}</div><div class="md">${md(m.text)}</div></div>`).join('')
+      : `<div class="empty">Saluda a ${esc(d.name)}. ${esc(d.functions || '')}</div>`) + (busy ? `<div class="typing">${esc(d.name)} está escribiendo…</div>` : '');
+    B.scrollTop = B.scrollHeight;
+  } else if (drawerTab === 'work') {
+    B.innerHTML = `<div class="stats"><div class="stat"><div class="v">${d.stats.done || 0}</div><div class="l">Tareas hechas</div></div><div class="stat"><div class="v">${d.stats.failed || 0}</div><div class="l">Con problemas</div></div><div class="stat"><div class="v">${money(d.cost.c)}</div><div class="l">Coste este mes</div></div></div>
+      <div class="card">${d.tasks.length ? d.tasks.map(t => taskRow({ ...t, employee_id: d.id })).join('') : '<div class="empty">Sin tareas todavía.</div>'}</div>`;
+  } else if (full) {
+    if (drawerTab === 'profile') {
+      B.innerHTML = `${[['name', 'Nombre'], ['role', 'Cargo'], ['specialty', 'Especialidad']].map(([k, l]) => `<div class="field"><label>${l}</label><input type="text" id="e_${k}" value="${esc(d[k] || '')}"></div>`).join('')}
+        <div class="field"><label>Departamento</label><select id="e_department_id">${S.departments.map(x => `<option value="${x.id}" ${x.id === d.department_id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></div>
+        ${[['personality', 'Personalidad profesional'], ['functions', 'Funciones'], ['instructions', 'Instrucciones particulares'], ['objectives', 'Objetivos']].map(([k, l]) => `<div class="field"><label>${l}</label><textarea id="e_${k}" rows="3">${esc(d[k] || '')}</textarea></div>`).join('')}
+        <div class="field"><label>Color</label><input type="color" id="e_color" value="${esc(d.color || '#64748b')}"></div>
+        <div class="row"><button class="btn gold" data-action="save-emp">Guardar ficha</button>${d.is_director ? '' : '<button class="btn sm danger" data-action="del-emp">Despedir</button>'}</div>
+        <p class="small faint">Los cambios en instrucciones quedan registrados en el historial.</p>`;
+    } else if (drawerTab === 'ai') {
+      B.innerHTML = `<div class="field"><label>Nivel de IA</label><select id="e_tier">${Object.entries(TIER).map(([k, l]) => `<option value="${k}" ${k === d.tier ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        <small>Automático: ELIOT decide según lo importante que sea cada tarea. Así solo se usa el mejor modelo cuando hace falta.</small></div>
+        <div class="field"><label>IA preferida</label><select id="e_engine_pref"><option value="auto">La que diga el plan de ahorro</option>${S.engines.map(e => `<option value="${e.id}" ${e.id === d.engine_pref ? 'selected' : ''} ${e.available ? '' : 'disabled'}>${esc(e.label)}${e.available ? '' : ' (no instalada)'}</option>`).join('')}</select></div>
+        <div class="field"><label>Modelo concreto (opcional)</label><input type="text" id="e_model_override" value="${esc(d.model_override || '')}" placeholder="p. ej. sonnet, opus, qwen2.5:7b"></div>
+        <h3>Herramientas autorizadas</h3><div class="checks">${S.tools.map(t => `<label><input type="checkbox" class="e_tool" value="${t.key}" ${d.tools.includes(t.key) ? 'checked' : ''}><span>${esc(t.label)}</span></label>`).join('')}</div>
+        <h3>Requieren tu aprobación antes de cada tarea</h3><div class="checks">${S.tools.map(t => `<label><input type="checkbox" class="e_appr" value="${t.key}" ${d.approval_tools.includes(t.key) ? 'checked' : ''}><span>${esc(t.label)}</span></label>`).join('')}</div>
+        <p class="small faint">Siempre bloqueado: borrar archivos, publicar, subir a internet (git push, deploy), comprar o contratar. Los empleados solo pueden escribir dentro de la carpeta del proyecto.</p>
+        <button class="btn gold" data-action="save-emp-ai">Guardar</button>`;
+    } else if (drawerTab === 'knowledge') {
+      B.innerHTML = `<p class="small muted">Documentación, procedimientos, ejemplos o datos que ${esc(d.name)} debe conocer. Se le añaden a todas sus tareas.</p>
+        <div class="card"><div class="field"><input type="text" id="k_title" placeholder="Título (p. ej. Tarifas 2026)"></div><div class="field"><textarea id="k_content" rows="5" placeholder="Pega aquí el texto…"></textarea></div>
+        <div class="row"><label class="btn sm">📎 Cargar archivo de texto<input type="file" id="k_file" accept=".txt,.md,.csv,.json,.html" hidden></label><div class="grow"></div><button class="btn gold sm" data-action="add-knowledge">Añadir</button></div></div>
+        ${d.knowledge.map(k => `<div class="card"><div class="row between"><b>${esc(k.title)}</b><button class="btn sm ghost" data-action="del-knowledge" data-id="${k.id}">Eliminar</button></div><div class="small muted">${esc(k.content).slice(0, 300)}${k.content.length > 300 ? '…' : ''}</div></div>`).join('')}`;
+      $('#k_file').onchange = async ev => { const f = ev.target.files[0]; if (!f) return; $('#k_title').value ||= f.name; $('#k_content').value = await f.text(); };
+    } else if (drawerTab === 'history') {
+      const F = { name: 'Nombre', role: 'Cargo', instructions: 'Instrucciones', personality: 'Personalidad', functions: 'Funciones', objectives: 'Objetivos', tools: 'Herramientas', tier: 'Nivel de IA', engine_pref: 'IA preferida', specialty: 'Especialidad', approval_tools: 'Aprobaciones', model_override: 'Modelo', department_id: 'Departamento', color: 'Color' };
+      B.innerHTML = `<h3>Cambios en su configuración</h3>${d.changes.map(c => `<div class="card small"><b>${F[c.field] || c.field}</b> · <span class="faint">${when(c.created_at)}</span><div class="muted">Antes: ${esc(c.old_value || '—').slice(0, 300)}</div><div>Ahora: ${esc(c.new_value || '—').slice(0, 300)}</div></div>`).join('') || '<div class="empty">Sin cambios.</div>'}
+        <h3>Actividad</h3><div class="log">${d.activity.map(a => `<div class="k-${a.kind}"><time>${hhmm(a.created_at)}</time><span>${esc(a.text)}</span></div>`).join('')}</div>`;
+    }
+  }
+}
+
+// ---------- modales ----------
+function modal(html, wide = false) { $('#modalBox').className = 'modal-box' + (wide ? ' wide' : ''); $('#modalBox').innerHTML = html; $('#modal').classList.remove('hidden'); }
+function closeModal() { if (!$('#modal').dataset.locked) $('#modal').classList.add('hidden'); }
+
+async function viewGoal(id) {
+  const g = await api(`goals/${id}`);
+  modal(`<div class="row between"><h1>Encargo</h1><button class="btn ghost" data-action="close-modal">✕</button></div>
+    <p>${esc(g.text)}</p><span class="badge s-${g.status}">${GOAL_ST[g.status]}</span>
+    ${g.report ? `<h2>Informe de ELIOT</h2><div class="card md">${md(g.report)}</div>` : ''}
+    <h2>Conversación</h2>${g.messages.map(m => `<div class="msg ${m.role}" style="margin-bottom:6px"><div class="who">${m.role === 'owner' ? 'Tú' : 'ELIOT'}</div><div class="md">${md(m.text)}</div></div>`).join('')}
+    <h2>Tareas (${g.tasks.length})</h2>
+    ${g.tasks.map(t => `<div class="card"><div class="row between"><b>${esc(t.title)}</b><span class="badge s-${t.status}">${TASK_ST[t.status]}</span></div>
+      <div class="small muted">👤 ${esc(t.emp)} · ${IMPORTANCE[t.importance]}${t.engine ? ` · 🤖 ${esc(t.engine)} ${esc(t.model || '')}` : ''} · ${money(t.cost_usd)}${t.depends_on.length ? ' · usa el trabajo de: ' + t.depends_on.map(d => esc(g.tasks.find(x => x.id === d)?.emp || '')).join(', ') : ''}</div>
+      ${t.review ? `<div class="small" style="margin-top:6px">🔍 ${esc(t.review)}</div>` : ''}
+      ${t.error ? `<div class="small k-error">${esc(t.error)}</div>` : ''}
+      ${t.result ? `<details style="margin-top:6px"><summary class="small">Ver entregable</summary><div class="md" style="margin-top:6px">${md(t.result)}</div></details>` : ''}
+      ${t.files.map(f => `<div class="small faint">📄 ${esc(f)}</div>`).join('')}</div>`).join('')}
+    ${g.tasks[0]?.files?.[0] ? `<button class="btn" data-action="open-path" data-path="${esc(g.tasks[0].files[0].replace(/[\\/][^\\/]+$/, ''))}">📂 Abrir carpeta de entregables</button>` : ''}`, true);
+}
+async function viewTask(id) {
+  const t = await api(`tasks/${id}`);
+  modal(`<div class="row between"><h1>Tarea</h1><button class="btn ghost" data-action="close-modal">✕</button></div>
+    <h3>${esc(t.title)}</h3><span class="badge s-${t.status}">${TASK_ST[t.status]}</span> <span class="small muted">👤 ${esc(empName(t.employee_id))}${t.engine ? ` · 🤖 ${esc(t.engine)} ${esc(t.model || '')}` : ''} · ${money(t.cost_usd)}</span>
+    <h2>Instrucciones</h2><div class="md card">${md(t.description || '')}</div>
+    ${t.review ? `<h2>Revisión</h2><div class="card">${esc(t.review)}</div>` : ''}
+    ${t.error ? `<h2>Error</h2><div class="card k-error">${esc(t.error)}</div>` : ''}
+    ${t.result ? `<h2>Resultado</h2><div class="md card">${md(t.result)}</div>` : ''}
+    ${t.files.map(f => `<div class="small faint">📄 ${esc(f)}</div>`).join('')}`, true);
+}
+
+function taskForm(empId = '') {
+  modal(`<div class="row between"><h1>Tarea directa</h1><button class="btn ghost" data-action="close-modal">✕</button></div>
+    <p class="muted small">Asigna una tarea a un empleado concreto sin pasar por ELIOT.</p>
+    <div class="field"><label>Para</label><select id="t_emp">${empOptions(empId, false)}</select></div>
+    <div class="field"><label>Título</label><input type="text" id="t_title"></div>
+    <div class="field"><label>Instrucciones</label><textarea id="t_desc" rows="5"></textarea></div>
+    <div class="row"><div class="field grow"><label>Proyecto</label><select id="t_proj">${projectOptions()}</select></div>
+    <div class="field grow"><label>Importancia</label><select id="t_imp"><option value="low">Sencilla (lo más barato)</option><option value="normal" selected>Normal</option><option value="critical">Importante (mejor modelo)</option></select></div></div>
+    <label class="row small"><input type="checkbox" id="t_appr"> Pedirme aprobación antes de empezar</label>
+    <div class="row" style="margin-top:12px"><button class="btn gold" data-action="create-task">Asignar</button></div>`);
+}
+
+function projectForm(p = {}) {
+  modal(`<div class="row between"><h1>${p.id ? 'Editar' : 'Nuevo'} proyecto</h1><button class="btn ghost" data-action="close-modal">✕</button></div>
+    <div class="field"><label>Nombre</label><input type="text" id="p_name" value="${esc(p.name || '')}"></div>
+    <div class="field"><label>Descripción</label><textarea id="p_desc" rows="2">${esc(p.description || '')}</textarea></div>
+    <div class="field"><label>Objetivos</label><textarea id="p_obj" rows="2">${esc(p.objectives || '')}</textarea></div>
+    <div class="field"><label>Instrucciones del proyecto (para todos los empleados)</label><textarea id="p_inst" rows="3">${esc(p.instructions || '')}</textarea></div>
+    <div class="field"><label>Carpeta en este ordenador</label><div class="row"><input type="text" id="p_folder" class="grow" value="${esc(p.folder || '')}" placeholder="Vacío = carpeta automática"><button class="btn sm" data-action="pick-folder" data-target="p_folder">Elegir…</button></div>
+      <small>Si eliges la carpeta de un proyecto que ya tienes (una web, una app…), los empleados trabajarán sobre ella.</small></div>
+    <div id="folderPicker"></div>
+    <div class="row" style="margin-top:12px"><button class="btn gold" data-action="save-project" data-id="${p.id || ''}">Guardar</button>${p.id ? `<button class="btn sm danger" data-action="del-project" data-id="${p.id}">Quitar proyecto</button>` : ''}</div>`);
+}
+
+async function folderPicker(target, dir) {
+  const f = await api('folders' + (dir ? '?dir=' + encodeURIComponent(dir) : ''));
+  $('#folderPicker').innerHTML = `<div class="card"><div class="row between small"><b>📂 ${esc(f.dir)}</b><button class="btn sm gold" data-action="choose-folder" data-target="${target}" data-path="${esc(f.dir)}">Usar esta carpeta</button></div>
+    <div class="pill-row" style="margin:8px 0">${f.shortcuts.map(s => `<button data-action="browse" data-target="${target}" data-path="${esc(s)}">${esc(s.split(/[\\/]/).pop())}</button>`).join('')}</div>
+    <div class="folder-list"><div data-action="browse" data-target="${target}" data-path="${esc(f.parent)}">⬆️ ..</div>${f.items.map(i => `<div data-action="browse" data-target="${target}" data-path="${esc(i.path)}">📁 ${esc(i.name)}</div>`).join('')}</div></div>`;
+}
+
+function automationForm(a = {}) {
+  modal(`<div class="row between"><h1>${a.id ? 'Editar' : 'Nueva'} automatización</h1><button class="btn ghost" data-action="close-modal">✕</button></div>
+    <div class="field"><label>Nombre</label><input type="text" id="a_name" value="${esc(a.name || '')}" placeholder="Informe semanal de competencia"></div>
+    <div class="field"><label>Quién lo hace</label><select id="a_emp"><option value="">ELIOT (organiza al equipo)</option>${empOptions(a.employee_id, false)}</select></div>
+    <div class="field"><label>Qué tiene que hacer</label><textarea id="a_prompt" rows="4">${esc(a.prompt || '')}</textarea></div>
+    <div class="field"><label>Proyecto</label><select id="a_proj">${projectOptions(a.project_id)}</select></div>
+    <div class="row"><div class="field"><label>Frecuencia</label><select id="a_kind"><option value="daily" ${a.schedule_kind === 'daily' ? 'selected' : ''}>Cada día</option><option value="weekly" ${a.schedule_kind === 'weekly' ? 'selected' : ''}>Cada semana</option><option value="every" ${a.schedule_kind === 'every' ? 'selected' : ''}>Cada X minutos</option></select></div>
+    <div class="field"><label>Hora</label><input type="time" id="a_time" value="${esc(a.at_time || '09:00')}"></div>
+    <div class="field"><label>Día</label><select id="a_wd">${['Domingo', 'Lunes', 'Martes', 'Miércoles', 'Jueves', 'Viernes', 'Sábado'].map((d, i) => `<option value="${i}" ${(a.weekday ?? 1) === i ? 'selected' : ''}>${d}</option>`).join('')}</select></div>
+    <div class="field"><label>Minutos</label><input type="number" id="a_every" min="5" value="${a.every_minutes || 60}"></div></div>
+    <button class="btn gold" data-action="save-auto" data-id="${a.id || ''}">Guardar</button>`);
+}
+
+function employeeForm() {
+  modal(`<div class="row between"><h1>Contratar empleado</h1><button class="btn ghost" data-action="close-modal">✕</button></div>
+    <div class="row"><div class="field grow"><label>Nombre</label><input type="text" id="n_name"></div><div class="field grow"><label>Cargo</label><input type="text" id="n_role"></div></div>
+    <div class="field"><label>Departamento</label><select id="n_dept">${S.departments.map(d => `<option value="${d.id}">${esc(d.name)}</option>`).join('')}</select></div>
+    <div class="field"><label>Especialidad</label><input type="text" id="n_spec"></div>
+    <div class="field"><label>Funciones</label><textarea id="n_func" rows="3"></textarea></div>
+    <div class="field"><label>Color</label><input type="color" id="n_color" value="#${Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, '0')}"></div>
+    <button class="btn gold" data-action="create-employee">Contratar</button>`);
+}
+
+// ---------- asistente de primera instalación ----------
+let W = {};
+async function wizard(b, step = 1) {
+  $('#modal').dataset.locked = W.allowClose ? '' : '1';
+  if (step === 1) W = { owner: W.owner || b?.user || '', name: '', template: 'empresa', projects: [], engines: b?.engines || W.engines, allowClose: W.allowClose };
+  const steps = `<div class="steps">${[1, 2, 3, 4].map(i => `<i class="${i <= step ? 'on' : ''}"></i>`).join('')}</div>`;
+  if (step === 1) modal(`<h1>Bienvenido a ELIOT</h1><p class="muted">Tu oficina virtual de inteligencia artificial. Vamos a prepararla para este ordenador en 4 pasos.</p>${steps}
+    <div class="field"><label>¿Cómo te llamas?</label><input type="text" id="w_owner" value="${esc(W.owner)}"></div>
+    <div class="field"><label>Nombre de tu oficina / empresa</label><input type="text" id="w_name" placeholder="Bestep, Tarjeta Local, …"></div>
+    <div class="row"><div class="grow"></div>${W.allowClose ? '<button class="btn ghost" data-action="wiz-cancel">Cancelar</button>' : ''}<button class="btn gold" data-action="wiz" data-step="2">Siguiente →</button></div>`);
+  if (step === 2) modal(`<h1>Tus inteligencias artificiales</h1><p class="muted">Esto es lo que he encontrado en este ordenador. Cada IA usa tu propia cuenta.</p>${steps}
+    <div id="wizEngines">${W.engines.map(e => `<div class="card engine-card"><span style="font-size:20px">${e.available ? '🟢' : '⚪'}</span><div><b>${esc(e.label)}</b><div class="small muted">${esc(e.note)}</div></div><span></span></div>`).join('')}</div>
+    <p class="small muted">Con una sola IA ya funciona. Puedes añadir más cuando quieras (Ajustes → Inteligencias artificiales).</p>
+    <div class="row"><button class="btn ghost" data-action="wiz" data-step="1">← Atrás</button><button class="btn sm" data-action="wiz-detect">🔄 Volver a detectar</button><div class="grow"></div><button class="btn gold" data-action="wiz" data-step="3">Siguiente →</button></div>`);
+  if (step === 3) modal(`<h1>Tu equipo</h1><p class="muted">Elige con qué plantilla empezar. Luego puedes contratar, editar o despedir a quien quieras.</p>${steps}
+    <label class="card row" style="cursor:pointer"><input type="radio" name="w_tpl" value="empresa" ${W.template === 'empresa' ? 'checked' : ''}><div><b>Empresa completa</b><div class="small muted">ELIOT + 12 empleados: investigación, desarrollo, marketing y ventas, diseño y audiovisual, administración y finanzas, calidad y creación de oficinas (Elliot Manager).</div></div></label>
+    <label class="card row" style="cursor:pointer"><input type="radio" name="w_tpl" value="desarrollo" ${W.template === 'desarrollo' ? 'checked' : ''}><div><b>Solo desarrollo</b><div class="small muted">ELIOT + desarrolladores + calidad. Ideal para gestionar webs y apps.</div></div></label>
+    <div class="row"><button class="btn ghost" data-action="wiz" data-step="2">← Atrás</button><div class="grow"></div><button class="btn gold" data-action="wiz" data-step="4">Siguiente →</button></div>`);
+  if (step === 4) {
+    modal(`<h1>Tus proyectos</h1><p class="muted">Añade los proyectos con los que quieres que trabaje la oficina. Puedes apuntar a carpetas que ya tienes en este ordenador.</p>${steps}
+      <div id="wizProjects">${W.projects.map((p, i) => `<div class="card row between"><div><b>📁 ${esc(p.name)}</b><div class="small faint">${esc(p.folder || 'Carpeta automática')}</div></div><button class="btn sm ghost" data-action="wiz-del-proj" data-i="${i}">Quitar</button></div>`).join('') || '<div class="empty">Ninguno todavía (puedes añadirlos luego).</div>'}</div>
+      <div class="card"><div class="row"><input type="text" id="w_pname" class="grow" placeholder="Nombre del proyecto"><input type="text" id="w_pfolder" class="grow" placeholder="Carpeta (opcional)"><button class="btn sm" data-action="pick-folder" data-target="w_pfolder">Elegir…</button><button class="btn sm gold" data-action="wiz-add-proj">Añadir</button></div><div id="folderPicker"></div></div>
+      <div class="row"><button class="btn ghost" data-action="wiz" data-step="3">← Atrás</button><div class="grow"></div><button class="btn gold" data-action="wiz-finish">Abrir mi oficina 🚀</button></div>`, true);
+  }
+}
+
+// ---------- acciones ----------
+const val = id => $('#' + id)?.value?.trim() ?? '';
+const ACTIONS = {
+  'tab': el => switchTab(el.dataset.tab),
+  'new-goal': () => { switchTab('director'); setTimeout(() => $('#goalText')?.focus(), 50); },
+  'send-goal': async () => {
+    const text = val('goalText'); if (!text) return toast('Escribe qué quieres conseguir', true);
+    await post('goals', { text, project_id: Number(val('goalProject')) || null, importance: val('goalImportance') });
+    $('#goalText').value = ''; toast('ELIOT está organizando el trabajo…'); refresh();
+  },
+  'answer-goal': async el => { const t = val('ans' + el.dataset.id); if (!t) return; await post(`goals/${el.dataset.id}/answer`, { text: t }); refresh(); },
+  'cancel-goal': async el => { if (confirm('¿Cancelar este encargo y detener sus tareas?')) { await post(`goals/${el.dataset.id}/cancel`); refresh(); } },
+  'view-goal': el => viewGoal(el.dataset.id),
+  'view-task': el => viewTask(el.dataset.id),
+  'cancel-task': async el => { await post(`tasks/${el.dataset.id}/cancel`); refresh(); },
+  'retry-task': async el => { await post(`tasks/${el.dataset.id}/retry`); refresh(); },
+  'approve': async el => { await post(`approvals/${el.dataset.id}`, { approve: true, note: val('note' + el.dataset.id) }); refresh(); },
+  'reject': async el => { await post(`approvals/${el.dataset.id}`, { approve: false, note: val('note' + el.dataset.id) }); refresh(); },
+  'report-changes': async el => { const n = prompt('¿Qué quieres que cambie ELIOT?'); if (n) { await post(`approvals/${el.dataset.id}`, { approve: true, note: n }); toast('ELIOT prepara las correcciones'); refresh(); } },
+  'emergency': async () => { if (confirm('¿Detener TODA la actividad de la oficina ahora?')) { await post('emergency', { on: true }); refresh(); } },
+  'resume': async () => { await post('emergency', { on: false }); refresh(); },
+  'zoom-in': () => office.zoom(1.2), 'zoom-out': () => office.zoom(1 / 1.2), 'zoom-fit': () => office.fit(),
+  'close-drawer': closeDrawer, 'close-modal': () => { delete $('#modal').dataset.locked; closeModal(); },
+  'send-chat': async () => {
+    const text = val('chatText'); if (!text) return;
+    $('#chatText').value = '';
+    try { await post(`employees/${drawerEmp}/chat`, { text, project_id: Number(val('chatProject')) || null }); } catch (e) { toast(e.message, true); }
+    setTimeout(() => loadDrawer(false), 300);
+  },
+  'reset-chat': async () => { if (confirm('¿Empezar una conversación nueva? Se borra el historial de chat.')) { await post(`employees/${drawerEmp}/reset-chat`); loadDrawer(true); } },
+  'emp-task': () => taskForm(drawerEmp),
+  'emp-pause': async () => { const e = S.employees.find(x => x.id === drawerEmp); await post(`employees/${drawerEmp}/pause`, { paused: !e.paused }); refresh(); },
+  'emp-stop': async () => { await post(`employees/${drawerEmp}/stop`); toast('Detenido'); refresh(); },
+  'save-emp': async () => {
+    const b = {}; ['name', 'role', 'specialty', 'personality', 'functions', 'instructions', 'objectives', 'color'].forEach(k => b[k] = $('#e_' + k).value);
+    b.department_id = Number($('#e_department_id').value);
+    await patch(`employees/${drawerEmp}`, b); toast('Ficha guardada'); refresh();
+  },
+  'save-emp-ai': async () => {
+    await patch(`employees/${drawerEmp}`, { tier: val('e_tier'), engine_pref: val('e_engine_pref'), model_override: val('e_model_override') || null,
+      tools: [...document.querySelectorAll('.e_tool:checked')].map(x => x.value), approval_tools: [...document.querySelectorAll('.e_appr:checked')].map(x => x.value) });
+    toast('Guardado'); refresh();
+  },
+  'del-emp': async () => { if (confirm('¿Despedir a este empleado? Sus tareas pendientes se cancelan.')) { await del(`employees/${drawerEmp}`); closeDrawer(); refresh(); } },
+  'add-knowledge': async () => { if (!val('k_content')) return; await post(`employees/${drawerEmp}/knowledge`, { title: val('k_title'), content: $('#k_content').value }); loadDrawer(true); },
+  'del-knowledge': async el => { await del(`knowledge/${el.dataset.id}`); loadDrawer(true); },
+  'new-task': () => taskForm(),
+  'create-task': async () => {
+    if (!val('t_title')) return toast('Pon un título', true);
+    await post('tasks', { employee_id: Number(val('t_emp')), title: val('t_title'), description: $('#t_desc').value || val('t_title'), project_id: Number(val('t_proj')) || null, importance: val('t_imp'), requires_approval: $('#t_appr').checked });
+    closeModal(); toast('Tarea asignada'); refresh();
+  },
+  'new-project': () => projectForm(),
+  'edit-project': el => projectForm(S.projects.find(p => p.id === Number(el.dataset.id))),
+  'save-project': async el => {
+    const b = { name: val('p_name'), description: $('#p_desc').value, objectives: $('#p_obj').value, instructions: $('#p_inst').value, folder: val('p_folder') || null };
+    if (!b.name) return toast('Pon un nombre', true);
+    try { el.dataset.id ? await patch(`projects/${el.dataset.id}`, b) : await post('projects', b); closeModal(); refresh(); } catch (e) { toast(e.message, true); }
+  },
+  'del-project': async el => { if (confirm('¿Quitar el proyecto de ELIOT? (No se borra ningún archivo)')) { await del(`projects/${el.dataset.id}`); closeModal(); refresh(); } },
+  'open-project': el => post(`projects/${el.dataset.id}/open`),
+  'open-path': el => post('open-folder', { path: el.dataset.path }),
+  'goal-for-project': el => { switchTab('director'); setTimeout(() => { $('#goalProject').value = el.dataset.id; $('#goalText').focus(); }, 50); },
+  'focus-project': el => { $('#projectFocus').value = el.dataset.id; office.focusProject = Number(el.dataset.id); },
+  'pick-folder': el => folderPicker(el.dataset.target),
+  'browse': el => folderPicker(el.dataset.target, el.dataset.path),
+  'choose-folder': el => { $('#' + el.dataset.target).value = el.dataset.path; $('#folderPicker').innerHTML = ''; if (el.dataset.target === 'w_pfolder' && !val('w_pname')) $('#w_pname').value = el.dataset.path.split(/[\\/]/).pop(); },
+  'new-automation': () => automationForm(),
+  'edit-auto': el => automationForm(S.automations.find(a => a.id === Number(el.dataset.id))),
+  'save-auto': async el => {
+    const b = { name: val('a_name'), prompt: $('#a_prompt').value, employee_id: Number(val('a_emp')) || null, project_id: Number(val('a_proj')) || null,
+      schedule_kind: val('a_kind'), at_time: val('a_time'), weekday: Number(val('a_wd')), every_minutes: Number(val('a_every')), enabled: 1 };
+    if (!b.name || !b.prompt) return toast('Pon nombre y qué tiene que hacer', true);
+    el.dataset.id ? await patch(`automations/${el.dataset.id}`, b) : await post('automations', b); closeModal(); refresh();
+  },
+  'toggle-auto': async el => { const a = S.automations.find(x => x.id === Number(el.dataset.id)); await patch(`automations/${a.id}`, { enabled: a.enabled ? 0 : 1 }); refresh(); },
+  'run-auto': async el => { await post(`automations/${el.dataset.id}/run`); toast('Se ejecutará en unos segundos'); },
+  'del-auto': async el => { if (confirm('¿Eliminar automatización?')) { await del(`automations/${el.dataset.id}`); refresh(); } },
+  'refresh-engines': async () => { await post('engines/refresh'); toast('IA detectadas de nuevo'); refresh(); },
+  'save-settings': async () => {
+    const routing = {}; ['low', 'normal', 'critical'].forEach(k => routing[k] = val('route_' + k).split(',').map(s => s.trim()).filter(Boolean));
+    await patch('settings', { routing, limit_threshold: Number(val('set_limit')) / 100, concurrency: Number(val('set_conc')), task_timeout_min: Number(val('set_timeout')),
+      max_tasks_per_goal: Number(val('set_maxtasks')), daily_budget_usd: Number(val('set_budget')), global_instructions: $('#set_global').value, office_name: val('set_name') });
+    toast('Ajustes guardados'); refresh();
+  },
+  'new-employee': () => employeeForm(),
+  'create-employee': async () => {
+    if (!val('n_name')) return toast('Pon un nombre', true);
+    const r = await post('employees', { name: val('n_name'), role: val('n_role'), department_id: Number(val('n_dept')), specialty: val('n_spec'), functions: $('#n_func').value, color: $('#n_color').value });
+    closeModal(); await refresh(); openDrawer(r.id, 'profile');
+  },
+  'new-department': async () => { const n = prompt('Nombre del departamento'); if (n) { await post('departments', { name: n }); refresh(); } },
+  'backup': async () => { const r = await post('backup'); toast('Copia guardada: ' + esc(r.file)); },
+  'changes': async () => {
+    const c = await api('changes');
+    modal(`<div class="row between"><h1>Historial de cambios</h1><button class="btn ghost" data-action="close-modal">✕</button></div>${c.map(x => `<div class="card small"><b>${esc(x.entity)} #${x.entity_id} · ${esc(x.field)}</b> <span class="faint">${when(x.created_at)}</span><div class="muted">Antes: ${esc(x.old_value || '—').slice(0, 200)}</div><div>Ahora: ${esc(x.new_value || '—').slice(0, 200)}</div></div>`).join('') || '<div class="empty">Sin cambios</div>'}`, true);
+  },
+  'switch-office': () => { const v = Number($('#officeSwitch').value); if (v) { localStorage.setItem('eliot.office', v); location.reload(); } },
+  'new-office': async () => { W = { allowClose: true }; const b = await api('bootstrap'); wizard(b); },
+  'wiz-cancel': () => { delete $('#modal').dataset.locked; closeModal(); },
+  'wiz': el => {
+    const step = Number(el.dataset.step);
+    if ($('#w_owner')) { W.owner = val('w_owner'); W.name = val('w_name'); if (step === 2 && !W.name) return toast('Ponle nombre a tu oficina', true); }
+    const tpl = document.querySelector('input[name=w_tpl]:checked'); if (tpl) W.template = tpl.value;
+    wizard(null, step);
+  },
+  'wiz-detect': async () => { await post('engines/refresh').catch(() => {}); const b = await api('bootstrap'); W.engines = b.engines; wizard(null, 2); },
+  'wiz-add-proj': () => { if (!val('w_pname')) return; W.projects.push({ name: val('w_pname'), folder: val('w_pfolder') || null }); wizard(null, 4); },
+  'wiz-del-proj': el => { W.projects.splice(Number(el.dataset.i), 1); wizard(null, 4); },
+  'wiz-finish': async () => {
+    if (val('w_pname')) W.projects.push({ name: val('w_pname'), folder: val('w_pfolder') || null });
+    const r = await api('offices', { method: 'POST', body: { name: W.name || 'Mi oficina', owner: W.owner, template: W.template, projects: W.projects } });
+    localStorage.setItem('eliot.office', r.id); location.reload();
+  },
+};
+
+document.addEventListener('click', async ev => {
+  const t = ev.target.closest('[data-tab]');
+  if (t && t.closest('#tabs')) return switchTab(t.dataset.tab);
+  const dt = ev.target.closest('[data-dtab]');
+  if (dt) { drawerTab = dt.dataset.dtab; document.querySelectorAll('#dTabs button').forEach(b => b.classList.toggle('active', b === dt)); return loadDrawer(true); }
+  const f = ev.target.closest('#taskFilter button');
+  if (f) { document.querySelectorAll('#taskFilter button').forEach(b => b.classList.toggle('on', b === f)); return LIVE.control(); }
+  const a = ev.target.closest('[data-action]');
+  if (!a) { if (ev.target.id === 'modal') closeModal(); return; }
+  ev.preventDefault();
+  try { await ACTIONS[a.dataset.action]?.(a); } catch (e) { toast(esc(e.message), true); }
+});
+document.addEventListener('keydown', ev => {
+  if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey)) {
+    if (ev.target.id === 'goalText') ACTIONS['send-goal']();
+    if (ev.target.id === 'chatText') ACTIONS['send-chat']();
+  }
+  if (ev.key === 'Enter' && ev.target.id?.startsWith('ans')) ACTIONS['answer-goal']({ dataset: { id: ev.target.id.slice(3) } });
+  if (ev.key === 'Escape') { if (!$('#modal').classList.contains('hidden')) closeModal(); else closeDrawer(); }
+});
+$('#projectFocus').addEventListener('change', e => { office.focusProject = Number(e.target.value) || null; });
+
+// selector de oficinas en ajustes
+const _settings = LIVE.settings;
+LIVE.settings = () => { _settings(); const sel = $('#officeSwitch'); if (sel && !sel.options.length) api('bootstrap').then(b => { sel.innerHTML = b.offices.map(o => `<option value="${o.id}" ${o.id === officeId ? 'selected' : ''}>${esc(o.name)}</option>`).join(''); }); };
+
+boot();

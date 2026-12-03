@@ -1,0 +1,13 @@
+{
+  "name": "eliot",
+  "version": "0.1.0",
+  "description": "ELIOT: oficina virtual de inteligencia artificial",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=22.13" },
+  "scripts": {
+    "start": "node --no-warnings server/index.js --open",
+    "dev": "node --no-warnings --watch server/index.js"
+  },
+  "license": "UNLICENSED"
+}

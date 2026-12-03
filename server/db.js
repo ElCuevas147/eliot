@@ -1,0 +1,144 @@
+// Base de datos local de ELIOT (SQLite integrado en Node, sin dependencias nativas).
+// Cada ordenador tiene la suya en ~/.eliot/eliot.db
+import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+
+export const DATA_DIR = process.env.ELIOT_DATA_DIR || path.join(os.homedir(), '.eliot');
+fs.mkdirSync(DATA_DIR, { recursive: true });
+export const DB_PATH = path.join(DATA_DIR, 'eliot.db');
+
+export const db = new DatabaseSync(DB_PATH);
+db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS offices (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, owner TEXT, slug TEXT UNIQUE,
+  created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS settings (
+  office_id INTEGER, key TEXT, value TEXT, PRIMARY KEY (office_id, key)
+);
+CREATE TABLE IF NOT EXISTS departments (
+  id INTEGER PRIMARY KEY, office_id INTEGER NOT NULL REFERENCES offices(id) ON DELETE CASCADE,
+  key TEXT, name TEXT NOT NULL, color TEXT, description TEXT, sort INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS employees (
+  id INTEGER PRIMARY KEY, office_id INTEGER NOT NULL REFERENCES offices(id) ON DELETE CASCADE,
+  department_id INTEGER REFERENCES departments(id) ON DELETE SET NULL,
+  is_director INTEGER DEFAULT 0,
+  name TEXT NOT NULL, role TEXT, specialty TEXT, personality TEXT, functions TEXT,
+  instructions TEXT, objectives TEXT, color TEXT, avatar TEXT,
+  tools TEXT DEFAULT '[]',           -- herramientas autorizadas (JSON)
+  approval_tools TEXT DEFAULT '[]',  -- herramientas que requieren aprobación (JSON)
+  tier TEXT DEFAULT 'auto',          -- auto | low | normal | critical
+  engine_pref TEXT DEFAULT 'auto',   -- auto | claude | codex | ollama
+  model_override TEXT,
+  status TEXT DEFAULT 'idle',        -- idle | working | thinking | collaborating | reviewing | needs_approval | error | offline | paused
+  status_detail TEXT,
+  paused INTEGER DEFAULT 0,
+  session_id TEXT,                   -- sesión de chat directo (Claude Code)
+  created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS knowledge (
+  id INTEGER PRIMARY KEY, office_id INTEGER NOT NULL, employee_id INTEGER REFERENCES employees(id) ON DELETE CASCADE,
+  project_id INTEGER, title TEXT, content TEXT, created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS projects (
+  id INTEGER PRIMARY KEY, office_id INTEGER NOT NULL REFERENCES offices(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, description TEXT, objectives TEXT, instructions TEXT,
+  folder TEXT,                       -- carpeta real del proyecto en este PC
+  budget_usd REAL DEFAULT 0, status TEXT DEFAULT 'active', color TEXT,
+  created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS goals (
+  id INTEGER PRIMARY KEY, office_id INTEGER NOT NULL, project_id INTEGER,
+  text TEXT NOT NULL, importance TEXT DEFAULT 'normal',
+  status TEXT DEFAULT 'planning',    -- planning | needs_info | running | reporting | done | failed | cancelled
+  plan TEXT, report TEXT, source TEXT DEFAULT 'owner',
+  created_at TEXT DEFAULT (datetime('now')), finished_at TEXT
+);
+CREATE TABLE IF NOT EXISTS tasks (
+  id INTEGER PRIMARY KEY, office_id INTEGER NOT NULL, goal_id INTEGER, project_id INTEGER,
+  ref TEXT, title TEXT NOT NULL, description TEXT, expected TEXT,
+  employee_id INTEGER, collaborators TEXT DEFAULT '[]', depends_on TEXT DEFAULT '[]',
+  priority INTEGER DEFAULT 2, importance TEXT DEFAULT 'normal', needs_tools INTEGER DEFAULT 1,
+  requires_approval INTEGER DEFAULT 0, approved INTEGER DEFAULT 0,
+  status TEXT DEFAULT 'pending',     -- pending | awaiting_approval | running | reviewing | done | failed | cancelled | paused
+  result TEXT, review TEXT, feedback TEXT, error TEXT, files TEXT DEFAULT '[]',
+  attempts INTEGER DEFAULT 0, max_attempts INTEGER DEFAULT 2,
+  engine TEXT, model TEXT, cost_usd REAL DEFAULT 0, deadline TEXT,
+  created_at TEXT DEFAULT (datetime('now')), started_at TEXT, finished_at TEXT
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id INTEGER PRIMARY KEY, office_id INTEGER NOT NULL, employee_id INTEGER, goal_id INTEGER,
+  role TEXT, text TEXT, created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS approvals (
+  id INTEGER PRIMARY KEY, office_id INTEGER NOT NULL, task_id INTEGER, goal_id INTEGER, employee_id INTEGER,
+  kind TEXT, title TEXT, detail TEXT, status TEXT DEFAULT 'pending',
+  created_at TEXT DEFAULT (datetime('now')), decided_at TEXT
+);
+CREATE TABLE IF NOT EXISTS activity (
+  id INTEGER PRIMARY KEY, office_id INTEGER NOT NULL, employee_id INTEGER, task_id INTEGER, goal_id INTEGER,
+  kind TEXT, text TEXT, created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS usage (
+  id INTEGER PRIMARY KEY, office_id INTEGER NOT NULL, employee_id INTEGER, task_id INTEGER, project_id INTEGER,
+  engine TEXT, model TEXT, billing TEXT, cost_usd REAL DEFAULT 0, tokens_in INTEGER DEFAULT 0, tokens_out INTEGER DEFAULT 0,
+  created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS automations (
+  id INTEGER PRIMARY KEY, office_id INTEGER NOT NULL, name TEXT, prompt TEXT,
+  employee_id INTEGER, project_id INTEGER,
+  schedule_kind TEXT DEFAULT 'daily', -- every | daily | weekly
+  every_minutes INTEGER, at_time TEXT, weekday INTEGER,
+  enabled INTEGER DEFAULT 1, last_run TEXT, next_run TEXT,
+  created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS changes (
+  id INTEGER PRIMARY KEY, office_id INTEGER NOT NULL, entity TEXT, entity_id INTEGER,
+  field TEXT, old_value TEXT, new_value TEXT, created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(office_id, status);
+CREATE INDEX IF NOT EXISTS idx_activity ON activity(office_id, id);
+CREATE INDEX IF NOT EXISTS idx_usage ON usage(office_id, created_at);
+`);
+
+export const all = (sql, ...p) => db.prepare(sql).all(...p);
+export const get = (sql, ...p) => db.prepare(sql).get(...p);
+export const run = (sql, ...p) => db.prepare(sql).run(...p);
+
+export function insert(table, obj) {
+  const keys = Object.keys(obj);
+  const r = db.prepare(`INSERT INTO ${table} (${keys.join(',')}) VALUES (${keys.map(() => '?').join(',')})`)
+    .run(...keys.map(k => norm(obj[k])));
+  return Number(r.lastInsertRowid);
+}
+
+export function update(table, id, obj) {
+  const keys = Object.keys(obj);
+  if (!keys.length) return;
+  db.prepare(`UPDATE ${table} SET ${keys.map(k => `${k}=?`).join(',')} WHERE id=?`)
+    .run(...keys.map(k => norm(obj[k])), id);
+}
+
+function norm(v) {
+  if (v === undefined) return null;
+  if (typeof v === 'boolean') return v ? 1 : 0;
+  if (v !== null && typeof v === 'object') return JSON.stringify(v);
+  return v;
+}
+
+export function getSetting(officeId, key, def = null) {
+  const r = get('SELECT value FROM settings WHERE office_id=? AND key=?', officeId, key);
+  if (!r) return def;
+  try { return JSON.parse(r.value); } catch { return r.value; }
+}
+export function setSetting(officeId, key, value) {
+  run('INSERT INTO settings (office_id,key,value) VALUES (?,?,?) ON CONFLICT(office_id,key) DO UPDATE SET value=excluded.value',
+    officeId, key, JSON.stringify(value));
+}
+
+export function parseJSON(s, def) { try { return s ? JSON.parse(s) : def; } catch { return def; } }

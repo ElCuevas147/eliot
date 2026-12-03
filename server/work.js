@@ -1,0 +1,588 @@
+// Motor de trabajo de ELIOT: planificación del director, cola de tareas, ejecución,
+// revisión, informes, chat directo y automatizaciones. Todo lo que se ve en la oficina sale de aquí.
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { all, get, run, insert, update, getSetting, setSetting, parseJSON } from './db.js';
+import { emit, changed, log } from './bus.js';
+import { engines, choose, TIER_LABEL } from './engines/index.js';
+import { TOOLS, ALWAYS_DENY } from './seed.js';
+
+const RANK = { low: 0, normal: 1, critical: 2 };
+const maxTier = (a, b) => (RANK[a] ?? 1) >= (RANK[b] ?? 1) ? a : b;
+const now = () => new Date().toISOString();
+const controllers = new Map(); // taskId -> AbortController
+const chatControllers = new Map(); // employeeId -> AbortController
+let ticking = false;
+
+// ---------- utilidades ----------
+export function workspaceFor(officeId, project) {
+  if (project?.folder) return project.folder;
+  const office = get('SELECT name FROM offices WHERE id=?', officeId);
+  const dir = path.join(os.homedir(), 'ELIOT-proyectos', slug(office?.name || 'oficina'), slug(project?.name || 'general'));
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+const slug = s => String(s).toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'x';
+
+function extractJSON(text) {
+  if (!text) return null;
+  const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/);
+  const raw = fence ? fence[1] : text;
+  const a = raw.indexOf('{'), b = raw.lastIndexOf('}');
+  if (a < 0 || b < a) return null;
+  try { return JSON.parse(raw.slice(a, b + 1)); } catch { return null; }
+}
+
+function setEmp(id, status, detail = null) {
+  if (!id) return;
+  update('employees', id, { status, status_detail: detail });
+  emit('employee', { id, status, detail });
+  changed();
+}
+
+function director(officeId) {
+  return get('SELECT * FROM employees WHERE office_id=? AND is_director=1', officeId);
+}
+
+function toolsFor(emp) {
+  const keys = parseJSON(emp.tools, []);
+  const claudeTools = new Set(), allow = new Set();
+  for (const k of keys) {
+    const t = TOOLS[k]; if (!t) continue;
+    t.claude.forEach(x => claudeTools.add(x));
+    t.allow.forEach(x => allow.add(x));
+  }
+  return { tools: [...claudeTools], allow: [...allow], deny: ALWAYS_DENY, keys };
+}
+
+function systemFor(officeId, emp, project) {
+  const global = getSetting(officeId, 'global_instructions', '');
+  const dept = emp.department_id ? get('SELECT name FROM departments WHERE id=?', emp.department_id) : null;
+  const know = all('SELECT title, content FROM knowledge WHERE office_id=? AND (employee_id=? OR (project_id=? AND employee_id IS NULL)) ORDER BY id DESC LIMIT 12',
+    officeId, emp.id, project?.id ?? -1);
+  const { keys } = toolsFor(emp);
+  return [
+    `# Quién eres\nTe llamas ${emp.name}. Cargo: ${emp.role || '-'}${dept ? ` (departamento de ${dept.name})` : ''}. Especialidad: ${emp.specialty || '-'}.`,
+    emp.personality && `Personalidad profesional: ${emp.personality}`,
+    emp.functions && `Tus funciones: ${emp.functions}`,
+    `# Instrucciones generales de la oficina\n${global}`,
+    emp.instructions && `# Tus instrucciones particulares\n${emp.instructions}`,
+    emp.objectives && `# Tus objetivos\n${emp.objectives}`,
+    project && `# Proyecto: ${project.name}\n${project.description || ''}\n${project.objectives ? 'Objetivos: ' + project.objectives : ''}\n${project.instructions || ''}`,
+    know.length && `# Conocimientos y documentación\n${know.map(k => `## ${k.title}\n${k.content}`).join('\n\n').slice(0, 12000)}`,
+    `# Tus permisos\nHerramientas autorizadas: ${keys.map(k => TOOLS[k]?.label).filter(Boolean).join(', ') || 'ninguna (solo texto)'}. Si necesitas algo que no tienes autorizado, explícalo en tu respuesta en vez de intentarlo.`,
+  ].filter(Boolean).join('\n\n');
+}
+
+// Ejecuta una llamada a una IA eligiendo motor/modelo y registrando el gasto real.
+async function callAI(officeId, { emp, tier, needsTools, prompt, system, cwd, task, goalId, projectId, signal, onEvent, resume }) {
+  const exclude = [];
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const pick = choose(officeId, { tier, needsTools, enginePref: emp?.engine_pref, modelOverride: emp?.model_override, exclude });
+    if (!pick) return { ok: false, error: needsTools
+      ? 'No hay ninguna IA con herramientas disponible (instala/inicia sesión en Claude Code o Codex, o espera a que se renueve el límite de tu plan).'
+      : 'No hay ninguna IA disponible en este ordenador.' };
+    const t = toolsFor(emp || { tools: '[]' });
+    const timeoutMs = getSetting(officeId, 'task_timeout_min', 20) * 60000;
+    const res = await engines[pick.engine].run({
+      prompt, system, model: pick.model, cwd, signal, onEvent, timeoutMs,
+      tools: needsTools ? t.tools : [], allow: needsTools ? t.allow : [], deny: t.deny,
+      resume: pick.engine === 'claude' ? resume : null,
+    });
+    res.engine = pick.engine; res.model = res.model || pick.model || 'por defecto'; res.reason = pick.reason;
+    if (res.tokens_in || res.tokens_out || res.cost_usd) {
+      insert('usage', { office_id: officeId, employee_id: emp?.id ?? null, task_id: task?.id ?? null, project_id: projectId ?? task?.project_id ?? null,
+        engine: pick.engine, model: res.model, billing: res.billing || 'subscription', cost_usd: res.cost_usd || 0,
+        tokens_in: res.tokens_in || 0, tokens_out: res.tokens_out || 0 });
+    }
+    if (res.rateLimited && !signal?.aborted) {
+      log(officeId, { employee_id: emp?.id, task_id: task?.id, goal_id: goalId, kind: 'warning', text: `${pick.engine} ha llegado al límite del plan. Paso el trabajo a otra IA.` });
+      exclude.push(pick.engine);
+      continue;
+    }
+    return res;
+  }
+  return { ok: false, error: 'Todas las IAs disponibles están en su límite de uso.' };
+}
+
+// ---------- 1. El director planifica un objetivo ----------
+export async function createGoal(officeId, { text, project_id = null, importance = 'normal', source = 'owner' }) {
+  const goalId = insert('goals', { office_id: officeId, project_id, text, importance, source, status: 'planning' });
+  insert('messages', { office_id: officeId, employee_id: director(officeId)?.id, goal_id: goalId, role: 'owner', text });
+  log(officeId, { goal_id: goalId, kind: 'goal', text: `Nuevo encargo: ${text.slice(0, 200)}` });
+  planGoal(officeId, goalId).catch(e => log(officeId, { goal_id: goalId, kind: 'error', text: 'Error planificando: ' + e.message }));
+  return goalId;
+}
+
+export async function planGoal(officeId, goalId) {
+  const goal = get('SELECT * FROM goals WHERE id=?', goalId);
+  const dir = director(officeId);
+  const project = goal.project_id ? get('SELECT * FROM projects WHERE id=?', goal.project_id) : null;
+  const staff = all(`SELECT e.id, e.name, e.role, e.specialty, e.functions, e.tools, e.paused, d.name AS dept FROM employees e
+    LEFT JOIN departments d ON d.id=e.department_id WHERE e.office_id=? AND e.is_director=0`, officeId);
+  const maxTasks = getSetting(officeId, 'max_tasks_per_goal', 8);
+  const history = all('SELECT role, text FROM messages WHERE goal_id=? ORDER BY id', goalId).map(m => `${m.role === 'owner' ? 'Propietario' : 'ELIOT'}: ${m.text}`).join('\n');
+
+  setEmp(dir.id, 'thinking', 'Planificando: ' + goal.text.slice(0, 60));
+  const prompt = `Eres ELIOT, director general. El propietario te ha hecho este encargo:
+
+"""${goal.text}"""
+${history.split('\n').length > 1 ? `\nConversación sobre este encargo:\n${history}\n` : ''}
+${project ? `Proyecto: ${project.name}. ${project.description || ''} ${project.objectives || ''}` : 'Sin proyecto concreto.'}
+
+Tu equipo (no te incluyas):
+${staff.map(s => `- id ${s.id}: ${s.name}, ${s.role} (${s.dept}). ${s.specialty}. Herramientas: ${parseJSON(s.tools, []).join(', ')}${s.paused ? ' [EN PAUSA]' : ''}`).join('\n')}
+
+Divide el encargo en tareas concretas y asígnalas. Reglas:
+- Usa SOLO los empleados necesarios (una tarea si basta con una). Máximo ${maxTasks} tareas.
+- Si una tarea necesita el resultado de otra, indícalo en "depende_de".
+- "importancia": "low" para redactar/resumir/formatear cosas simples, "normal" para la mayoría, "critical" SOLO si un error sería caro (decisiones de negocio importantes, código en producción, dinero). Esto decide qué modelo se usa y cuánto cuesta.
+- "necesita_herramientas": true si debe buscar en internet, leer o crear archivos; false si es solo redactar texto con lo que ya tiene.
+- "requiere_aprobacion": true si la tarea implica algo irreversible, publicar, contactar a terceros, gastar dinero o tocar algo en producción.
+- Si te falta información imprescindible para empezar, no inventes: pon las preguntas en "preguntas" y deja "tareas" vacío.
+
+Responde SOLO con JSON:
+{"resumen":"qué has entendido y cómo lo vas a organizar (2-3 frases)","preguntas":[],"tareas":[{"ref":"t1","titulo":"","descripcion":"instrucciones claras y completas para el empleado","empleado_id":0,"depende_de":[],"importancia":"normal","necesita_herramientas":true,"requiere_aprobacion":false,"resultado_esperado":""}]}`;
+
+  const res = await callAI(officeId, { emp: { ...dir, tools: '[]' }, tier: maxTier('normal', goal.importance), needsTools: false,
+    prompt, system: systemFor(officeId, dir, project), cwd: workspaceFor(officeId, project), goalId, projectId: goal.project_id });
+  setEmp(dir.id, 'idle');
+  if (!res.ok) {
+    update('goals', goalId, { status: 'failed', report: 'No se pudo planificar: ' + res.error });
+    log(officeId, { goal_id: goalId, employee_id: dir.id, kind: 'error', text: 'No se pudo planificar: ' + res.error });
+    return;
+  }
+  const plan = extractJSON(res.text);
+  if (!plan) {
+    update('goals', goalId, { status: 'failed', report: 'El director no devolvió un plan válido.\n\n' + res.text });
+    log(officeId, { goal_id: goalId, kind: 'error', text: 'Plan no válido' });
+    return;
+  }
+  update('goals', goalId, { plan: JSON.stringify(plan) });
+  const tasks = (plan.tareas || []).slice(0, maxTasks);
+  if (!tasks.length) {
+    update('goals', goalId, { status: 'needs_info' });
+    const q = (plan.preguntas || []).map(x => '• ' + x).join('\n');
+    insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text: `${plan.resumen || ''}\n\nAntes de empezar necesito saber:\n${q}` });
+    insert('approvals', { office_id: officeId, goal_id: goalId, employee_id: dir.id, kind: 'question', title: 'ELIOT necesita información', detail: q });
+    setEmp(dir.id, 'needs_approval', 'Tiene preguntas para ti');
+    log(officeId, { goal_id: goalId, employee_id: dir.id, kind: 'question', text: 'ELIOT necesita más información antes de empezar' });
+    return;
+  }
+  const staffIds = new Set(staff.map(s => s.id));
+  const fallback = staff[0]?.id;
+  const refToId = {};
+  for (const t of tasks) {
+    const empId = staffIds.has(Number(t.empleado_id)) ? Number(t.empleado_id) : fallback;
+    const importance = ['low', 'normal', 'critical'].includes(t.importancia) ? t.importancia : 'normal';
+    refToId[t.ref] = insert('tasks', { office_id: officeId, goal_id: goalId, project_id: goal.project_id, ref: t.ref,
+      title: String(t.titulo || 'Tarea').slice(0, 200), description: t.descripcion || '', expected: t.resultado_esperado || '',
+      employee_id: empId, importance: goal.importance === 'critical' ? maxTier(importance, 'normal') : importance,
+      needs_tools: t.necesita_herramientas !== false, requires_approval: !!t.requiere_aprobacion, status: 'pending' });
+  }
+  for (const t of tasks) {
+    const deps = (t.depende_de || []).map(r => refToId[r]).filter(Boolean);
+    if (deps.length) update('tasks', refToId[t.ref], { depends_on: deps });
+  }
+  update('goals', goalId, { status: 'running' });
+  const names = tasks.map(t => staff.find(s => s.id === Number(t.empleado_id))?.name).filter(Boolean);
+  insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee',
+    text: `${plan.resumen || 'Entendido.'}\n\nHe creado ${tasks.length} tarea(s) para ${[...new Set(names)].join(', ')}.${(plan.preguntas || []).length ? '\n\nDudas que convendría aclarar: ' + plan.preguntas.join(' / ') : ''}` });
+  log(officeId, { goal_id: goalId, employee_id: dir.id, kind: 'plan', text: `Plan listo: ${tasks.length} tareas (${res.reason})` });
+  tick();
+}
+
+// El propietario responde a las preguntas del director → se vuelve a planificar
+export function answerGoal(officeId, goalId, text) {
+  insert('messages', { office_id: officeId, employee_id: director(officeId)?.id, goal_id: goalId, role: 'owner', text });
+  run("UPDATE approvals SET status='answered', decided_at=? WHERE goal_id=? AND kind='question' AND status='pending'", now(), goalId);
+  update('goals', goalId, { status: 'planning' });
+  planGoal(officeId, goalId).catch(e => log(officeId, { goal_id: goalId, kind: 'error', text: e.message }));
+}
+
+// ---------- 2. Cola de tareas ----------
+export function tick() {
+  if (ticking) return;
+  ticking = true;
+  try {
+    for (const office of all('SELECT id FROM offices')) scheduleOffice(office.id);
+  } finally { ticking = false; }
+}
+
+function spentToday(officeId, billing) {
+  return get("SELECT COALESCE(SUM(cost_usd),0) AS c FROM usage WHERE office_id=? AND date(created_at)=date('now') AND billing=?", officeId, billing).c;
+}
+
+function scheduleOffice(officeId) {
+  if (getSetting(officeId, 'emergency_stop', false)) return;
+  const concurrency = getSetting(officeId, 'concurrency', 2);
+  let running = get("SELECT COUNT(*) AS n FROM tasks WHERE office_id=? AND status IN ('running','reviewing')", officeId).n;
+  if (running >= concurrency) return;
+  const budget = getSetting(officeId, 'daily_budget_usd', 0);
+  if (budget > 0 && spentToday(officeId, 'subscription') + spentToday(officeId, 'api') >= budget) {
+    if (!getSetting(officeId, 'budget_warned_' + new Date().toDateString())) {
+      setSetting(officeId, 'budget_warned_' + new Date().toDateString(), true);
+      log(officeId, { kind: 'warning', text: `Límite diario de ${budget} $ alcanzado. Las tareas esperan a mañana o a que subas el límite.` });
+    }
+    return;
+  }
+  const busy = new Set(all("SELECT employee_id FROM tasks WHERE office_id=? AND status='running'", officeId).map(r => r.employee_id));
+  for (const id of chatControllers.keys()) busy.add(id);
+  const pending = all(`SELECT t.*, e.paused AS emp_paused, e.approval_tools AS emp_appr, e.tools AS emp_tools FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id
+    WHERE t.office_id=? AND t.status='pending' ORDER BY t.priority, t.id`, officeId);
+  for (const t of pending) {
+    if (running >= concurrency) break;
+    const deps = parseJSON(t.depends_on, []);
+    if (deps.length) {
+      const st = all(`SELECT status FROM tasks WHERE id IN (${deps.map(() => '?').join(',')})`, ...deps).map(r => r.status);
+      if (st.some(s => s === 'failed' || s === 'cancelled')) {
+        update('tasks', t.id, { status: 'failed', error: 'Una tarea de la que dependía no se completó', finished_at: now() });
+        log(officeId, { task_id: t.id, goal_id: t.goal_id, kind: 'error', text: `"${t.title}" no puede hacerse: falló una tarea previa` });
+        checkGoal(officeId, t.goal_id);
+        continue;
+      }
+      if (!st.every(s => s === 'done')) continue;
+    }
+    if (t.emp_paused || busy.has(t.employee_id)) continue;
+    // herramientas del empleado que el propietario quiere autorizar tarea a tarea
+    const apprTools = parseJSON(t.emp_appr, []).filter(k => parseJSON(t.emp_tools, []).includes(k));
+    const needsOk = t.requires_approval || (t.needs_tools && apprTools.length > 0);
+    if (needsOk && !t.approved) {
+      if (!t.requires_approval) t.description = `${t.description}\n\n(Usará: ${apprTools.map(k => TOOLS[k]?.label).join(', ')})`;
+      update('tasks', t.id, { status: 'awaiting_approval' });
+      const emp = get('SELECT name FROM employees WHERE id=?', t.employee_id);
+      insert('approvals', { office_id: officeId, task_id: t.id, goal_id: t.goal_id, employee_id: t.employee_id, kind: 'task',
+        title: `${emp?.name || 'Un empleado'} quiere empezar: ${t.title}`, detail: t.description });
+      setEmp(t.employee_id, 'needs_approval', 'Esperando tu autorización');
+      log(officeId, { task_id: t.id, employee_id: t.employee_id, kind: 'approval', text: `Necesita tu aprobación: ${t.title}` });
+      continue;
+    }
+    // si no hay ninguna IA disponible ahora (límite del plan), la tarea espera en vez de fallar
+    const emp = get('SELECT tier, engine_pref, model_override FROM employees WHERE id=?', t.employee_id);
+    const tier = emp?.tier && emp.tier !== 'auto' ? maxTier(emp.tier, t.importance === 'critical' ? 'critical' : 'low') : t.importance;
+    if (!choose(officeId, { tier, needsTools: !!t.needs_tools, enginePref: emp?.engine_pref, modelOverride: emp?.model_override })) {
+      const key = 'waiting_ai_' + t.id;
+      if (!getSetting(officeId, key)) { setSetting(officeId, key, true); log(officeId, { task_id: t.id, employee_id: t.employee_id, kind: 'warning', text: `"${t.title}" espera: ninguna IA disponible ahora mismo (límite del plan o no instalada)` }); }
+      continue;
+    }
+    busy.add(t.employee_id);
+    running++;
+    runTask(officeId, t.id).catch(e => {
+      update('tasks', t.id, { status: 'failed', error: e.message, finished_at: now() });
+      log(officeId, { task_id: t.id, kind: 'error', text: 'Error interno: ' + e.message });
+    });
+  }
+}
+
+// ---------- 3. Ejecutar una tarea ----------
+async function runTask(officeId, taskId) {
+  const t = get('SELECT * FROM tasks WHERE id=?', taskId);
+  const emp = get('SELECT * FROM employees WHERE id=?', t.employee_id);
+  const project = t.project_id ? get('SELECT * FROM projects WHERE id=?', t.project_id) : null;
+  const goal = t.goal_id ? get('SELECT * FROM goals WHERE id=?', t.goal_id) : null;
+  const cwd = workspaceFor(officeId, project);
+  const ctrl = new AbortController();
+  controllers.set(taskId, ctrl);
+  update('tasks', taskId, { status: 'running', started_at: now(), attempts: t.attempts + 1, error: null });
+  setEmp(emp.id, 'working', t.title);
+  log(officeId, { employee_id: emp.id, task_id: taskId, goal_id: t.goal_id, kind: 'start', text: `${emp.name} empieza: ${t.title}` });
+
+  const deps = parseJSON(t.depends_on, []);
+  const depWork = deps.length ? all(`SELECT t.title, t.result, e.name FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE t.id IN (${deps.map(() => '?').join(',')})`, ...deps) : [];
+  for (const d of depWork) log(officeId, { employee_id: emp.id, task_id: taskId, kind: 'collab', text: `${emp.name} recibe el trabajo de ${d.name}: ${d.title}` });
+  if (depWork.length) setEmp(emp.id, 'collaborating', 'Leyendo el trabajo de ' + depWork.map(d => d.name).join(', '));
+
+  const prompt = [
+    goal && `Encargo general del propietario: ${goal.text}`,
+    `# Tu tarea: ${t.title}\n${t.description}`,
+    t.expected && `Resultado esperado: ${t.expected}`,
+    depWork.length && `# Trabajo previo de tus compañeros (úsalo)\n${depWork.map(d => `## ${d.name} — ${d.title}\n${(d.result || '').slice(0, 8000)}`).join('\n\n')}`,
+    t.feedback && t.result && `# Tu entrega anterior\n${t.result.slice(0, 10000)}`,
+    t.feedback && `# Correcciones pedidas por el director tras el intento anterior\n${t.feedback}\n\nEntrega la versión COMPLETA corregida (todo lo pedido en la tarea, no solo la parte corregida).`,
+    `Carpeta de trabajo: ${cwd}`,
+    `IMPORTANTE: tu respuesta final debe contener el entregable completo (el texto, la tabla, el código o los datos), no solo un resumen, aunque también lo guardes en un archivo. ELIOT y tus compañeros solo verán lo que pongas en tu respuesta.`,
+  ].filter(Boolean).join('\n\n');
+
+  let lastLog = 0;
+  const tier = emp.tier && emp.tier !== 'auto' ? maxTier(emp.tier, t.importance === 'critical' ? 'critical' : 'low') : t.importance;
+  const res = await callAI(officeId, {
+    emp, tier, needsTools: !!t.needs_tools, prompt, system: systemFor(officeId, emp, project), cwd, task: t, goalId: t.goal_id, signal: ctrl.signal,
+    onEvent: ev => {
+      if (ev.kind === 'tool') {
+        setEmp(emp.id, 'working', `${ev.name}${ev.detail ? ': ' + ev.detail : ''}`);
+        if (Date.now() - lastLog > 1500) { lastLog = Date.now(); log(officeId, { employee_id: emp.id, task_id: taskId, kind: 'tool', text: `${emp.name} · ${ev.name} ${ev.detail || ''}` }); }
+      } else if (ev.kind === 'thinking') setEmp(emp.id, 'thinking', t.title);
+    },
+  });
+  controllers.delete(taskId);
+  const cur = get('SELECT status, attempts, max_attempts FROM tasks WHERE id=?', taskId);
+  update('tasks', taskId, { engine: res.engine, model: res.model, cost_usd: (t.cost_usd || 0) + (res.cost_usd || 0) });
+  if (cur.status === 'cancelled' || res.aborted) { setEmp(emp.id, emp.paused ? 'paused' : 'idle'); checkGoal(officeId, t.goal_id); return; }
+
+  if (!res.ok) {
+    if (cur.attempts < cur.max_attempts) {
+      update('tasks', taskId, { status: 'pending', error: res.error, feedback: `El intento anterior falló con este error: ${res.error}` });
+      setEmp(emp.id, 'error', res.error?.slice(0, 80));
+      log(officeId, { employee_id: emp.id, task_id: taskId, kind: 'error', text: `${emp.name} tuvo un error (se reintentará): ${res.error}` });
+    } else {
+      update('tasks', taskId, { status: 'failed', error: res.error, finished_at: now() });
+      setEmp(emp.id, 'error', res.error?.slice(0, 80));
+      log(officeId, { employee_id: emp.id, task_id: taskId, kind: 'error', text: `"${t.title}" ha fallado: ${res.error}` });
+      checkGoal(officeId, t.goal_id);
+    }
+    setTimeout(tick, 1000);
+    return;
+  }
+
+  // Guardar el entregable como archivo real
+  const files = [];
+  try {
+    const outDir = path.join(cwd, 'ELIOT-entregables', `${t.goal_id || 'sueltas'}-${slug(goal?.text || 'tareas').slice(0, 30)}`);
+    fs.mkdirSync(outDir, { recursive: true });
+    const f = path.join(outDir, `${t.ref || t.id}-${slug(t.title)}.md`);
+    fs.writeFileSync(f, `# ${t.title}\n\n_Hecho por ${emp.name} · ${res.engine} ${res.model} · ${new Date().toLocaleString('es-ES')}_\n\n${res.text}\n`);
+    files.push(f);
+  } catch (e) { log(officeId, { task_id: taskId, kind: 'warning', text: 'No se pudo guardar el archivo: ' + e.message }); }
+
+  update('tasks', taskId, { status: 'reviewing', result: res.text, files });
+  setEmp(emp.id, 'idle');
+  log(officeId, { employee_id: emp.id, task_id: taskId, kind: 'done', text: `${emp.name} entrega "${t.title}" (${res.reason})` });
+  await reviewTask(officeId, taskId);
+  setTimeout(tick, 300);
+}
+
+// ---------- 4. Revisión del director ----------
+async function reviewTask(officeId, taskId) {
+  const t = get('SELECT * FROM tasks WHERE id=?', taskId);
+  const dir = director(officeId);
+  const emp = get('SELECT name FROM employees WHERE id=?', t.employee_id);
+  setEmp(dir.id, 'reviewing', `Revisando a ${emp?.name}: ${t.title}`);
+  const res = await callAI(officeId, { emp: { ...dir, tools: '[]', engine_pref: 'auto' }, tier: t.importance === 'critical' ? 'normal' : 'low', needsTools: false,
+    system: 'Eres el director de una oficina. Revisas entregables con criterio y sin ser quisquilloso. Responde solo JSON.',
+    prompt: `Tarea encargada: ${t.title}\nInstrucciones: ${t.description}\nResultado esperado: ${t.expected || '-'}\n\nEntregable:\n"""\n${(t.result || '').slice(0, 12000)}\n"""\n\n¿Cumple lo pedido? Si le falta algo importante o tiene errores claros, recházalo explicando qué corregir.\nResponde SOLO: {"aprobado":true,"comentario":"una o dos frases"}`,
+    task: t, goalId: t.goal_id });
+  setEmp(dir.id, 'idle');
+  const verdict = res.ok ? extractJSON(res.text) : null;
+  if (!verdict) {
+    update('tasks', taskId, { status: 'done', review: 'Sin revisión automática (' + (res.error || 'respuesta no válida') + ')', finished_at: now() });
+  } else if (verdict.aprobado === false && t.attempts < t.max_attempts) {
+    update('tasks', taskId, { status: 'pending', review: verdict.comentario, feedback: verdict.comentario });
+    log(officeId, { employee_id: dir.id, task_id: taskId, kind: 'review', text: `ELIOT pide correcciones a ${emp?.name}: ${verdict.comentario}` });
+    return;
+  } else {
+    update('tasks', taskId, { status: 'done', review: (verdict.aprobado === false ? '⚠️ Aceptada con reservas: ' : '✅ ') + (verdict.comentario || ''), finished_at: now() });
+    log(officeId, { employee_id: dir.id, task_id: taskId, kind: 'review', text: `ELIOT revisa "${t.title}": ${verdict.comentario || 'OK'}` });
+  }
+  checkGoal(officeId, t.goal_id);
+}
+
+// ---------- 5. Informe final ----------
+function checkGoal(officeId, goalId) {
+  if (!goalId) return;
+  const goal = get('SELECT * FROM goals WHERE id=?', goalId);
+  if (!goal || !['running'].includes(goal.status)) return;
+  const tasks = all('SELECT status FROM tasks WHERE goal_id=?', goalId);
+  if (!tasks.length || tasks.some(t => !['done', 'failed', 'cancelled'].includes(t.status))) return;
+  update('goals', goalId, { status: 'reporting' });
+  reportGoal(officeId, goalId).catch(e => log(officeId, { goal_id: goalId, kind: 'error', text: 'Error en informe: ' + e.message }));
+}
+
+async function reportGoal(officeId, goalId) {
+  const goal = get('SELECT * FROM goals WHERE id=?', goalId);
+  const dir = director(officeId);
+  const tasks = all(`SELECT t.*, e.name AS emp FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE goal_id=? ORDER BY t.id`, goalId);
+  const cost = tasks.reduce((s, t) => s + (t.cost_usd || 0), 0);
+  setEmp(dir.id, 'thinking', 'Preparando el informe final');
+  const res = await callAI(officeId, { emp: { ...dir, tools: '[]' }, tier: goal.importance === 'critical' ? 'critical' : 'normal', needsTools: false,
+    system: systemFor(officeId, dir, null),
+    prompt: `Prepara el informe final para el propietario sobre este encargo: "${goal.text}"
+
+Trabajo realizado:
+${tasks.map(t => `## ${t.title} — ${t.emp} — estado: ${t.status}${t.review ? ' — revisión: ' + t.review : ''}${t.error ? ' — error: ' + t.error : ''}
+Archivos: ${parseJSON(t.files, []).join(', ') || 'ninguno'}
+${(t.result || '').slice(0, 5000)}`).join('\n\n')}
+
+Escribe en markdown, claro y sin relleno, con estas secciones:
+## Resultado
+(la propuesta o conclusión final, integrando el trabajo de todos: esto es lo más importante)
+## Qué se ha hecho y quién
+## Archivos generados
+## Problemas encontrados
+## Pendiente / próximos pasos
+## ¿Necesita tu aprobación?
+No inventes nada que no esté en el trabajo realizado.`, goalId });
+  const header = `_Coste equivalente registrado: ${cost.toFixed(3)} $ · ${tasks.length} tareas_\n\n`;
+  const report = res.ok ? header + res.text : header + 'No se pudo generar el informe automático (' + res.error + '). Resultados:\n\n' + tasks.map(t => `### ${t.title} (${t.emp}, ${t.status})\n${t.result || t.error || ''}`).join('\n\n');
+  const failed = tasks.some(t => t.status === 'failed');
+  update('goals', goalId, { status: failed ? 'failed' : 'done', report, finished_at: now() });
+  insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text: `📋 Informe listo: ${goal.text.slice(0, 80)}` });
+  insert('approvals', { office_id: officeId, goal_id: goalId, employee_id: dir.id, kind: 'report', title: `Informe para revisar: ${goal.text.slice(0, 80)}`, detail: '' });
+  try {
+    const project = goal.project_id ? get('SELECT * FROM projects WHERE id=?', goal.project_id) : null;
+    const outDir = path.join(workspaceFor(officeId, project), 'ELIOT-entregables', `${goalId}-${slug(goal.text).slice(0, 30)}`);
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(path.join(outDir, '00-INFORME.md'), `# Informe: ${goal.text}\n\n${report}\n`);
+  } catch {}
+  setEmp(dir.id, 'needs_approval', 'Tiene un informe para ti');
+  log(officeId, { goal_id: goalId, employee_id: dir.id, kind: 'report', text: `Informe final listo: ${goal.text.slice(0, 100)}` });
+  emit('notify', { title: 'Informe listo', text: goal.text.slice(0, 120) });
+}
+
+// ---------- 6. Chat directo con un empleado ----------
+export async function chat(officeId, employeeId, text, projectId = null) {
+  const emp = get('SELECT * FROM employees WHERE id=?', employeeId);
+  if (chatControllers.has(employeeId)) throw new Error(`${emp.name} todavía está respondiendo`);
+  const project = projectId ? get('SELECT * FROM projects WHERE id=?', projectId) : null;
+  insert('messages', { office_id: officeId, employee_id: employeeId, role: 'owner', text });
+  changed();
+  const ctrl = new AbortController();
+  chatControllers.set(employeeId, ctrl);
+  const prevStatus = emp.status;
+  setEmp(employeeId, 'thinking', 'Hablando contigo');
+  const history = all('SELECT role, text FROM messages WHERE employee_id=? AND goal_id IS NULL ORDER BY id DESC LIMIT 12', employeeId).reverse();
+  const needsTools = parseJSON(emp.tools, []).length > 0;
+  try {
+    const res = await callAI(officeId, { emp, tier: emp.tier === 'auto' ? 'normal' : emp.tier, needsTools,
+      system: systemFor(officeId, emp, project) + '\n\nAhora estás hablando directamente con el propietario en tu despacho. Sé conversacional y breve.',
+      prompt: emp.session_id ? text : `Conversación reciente:\n${history.slice(0, -1).map(m => `${m.role === 'owner' ? 'Propietario' : emp.name}: ${m.text}`).join('\n')}\n\nPropietario: ${text}`,
+      resume: emp.session_id, cwd: workspaceFor(officeId, project), projectId, signal: ctrl.signal,
+      onEvent: ev => { if (ev.kind === 'tool') setEmp(employeeId, 'working', `${ev.name}${ev.detail ? ': ' + ev.detail : ''}`); } });
+    if (res.session_id && res.engine === 'claude') update('employees', employeeId, { session_id: res.session_id });
+    const reply = res.ok ? res.text : `⚠️ No he podido responder: ${res.error}`;
+    insert('messages', { office_id: officeId, employee_id: employeeId, role: 'employee', text: reply });
+    if (!res.ok && emp.session_id) update('employees', employeeId, { session_id: null });
+    return { reply, engine: res.engine, model: res.model };
+  } finally {
+    chatControllers.delete(employeeId);
+    const fresh = get('SELECT status, paused FROM employees WHERE id=?', employeeId);
+    setEmp(employeeId, fresh.paused ? 'paused' : (prevStatus === 'needs_approval' ? 'needs_approval' : 'idle'));
+    setTimeout(tick, 200);
+  }
+}
+
+// ---------- 7. Control: aprobar, parar, pausar ----------
+export function decideApproval(officeId, approvalId, approve, note = '') {
+  const a = get('SELECT * FROM approvals WHERE id=? AND office_id=?', approvalId, officeId);
+  if (!a) throw new Error('Aprobación no encontrada');
+  update('approvals', approvalId, { status: approve ? 'approved' : 'rejected', decided_at: now() });
+  if (a.kind === 'task' && a.task_id) {
+    if (approve) update('tasks', a.task_id, { approved: 1, status: 'pending' });
+    else { update('tasks', a.task_id, { status: 'cancelled', error: 'Rechazada por el propietario' + (note ? ': ' + note : ''), finished_at: now() }); }
+    const t = get('SELECT employee_id, goal_id, title FROM tasks WHERE id=?', a.task_id);
+    setEmp(t.employee_id, 'idle');
+    log(officeId, { task_id: a.task_id, kind: 'approval', text: `${approve ? 'Aprobada' : 'Rechazada'}: ${t.title}` });
+    if (!approve) checkGoal(officeId, t.goal_id);
+  }
+  if (a.kind === 'report') {
+    if (note) createGoal(officeId, { text: `Correcciones al informe "${get('SELECT text FROM goals WHERE id=?', a.goal_id)?.text}": ${note}`, project_id: get('SELECT project_id FROM goals WHERE id=?', a.goal_id)?.project_id });
+    const pend = get("SELECT COUNT(*) n FROM approvals WHERE office_id=? AND employee_id=? AND status='pending'", officeId, a.employee_id).n;
+    if (!pend) setEmp(a.employee_id, 'idle');
+  }
+  tick();
+}
+
+export function cancelTask(officeId, taskId) {
+  const t = get('SELECT * FROM tasks WHERE id=? AND office_id=?', taskId, officeId);
+  if (!t) return;
+  update('tasks', taskId, { status: 'cancelled', error: 'Detenida por el propietario', finished_at: now() });
+  controllers.get(taskId)?.abort();
+  setEmp(t.employee_id, 'idle');
+  log(officeId, { task_id: taskId, employee_id: t.employee_id, kind: 'stop', text: `Tarea detenida: ${t.title}` });
+  checkGoal(officeId, t.goal_id);
+}
+
+export function retryTask(officeId, taskId) {
+  update('tasks', taskId, { status: 'pending', attempts: 0, error: null, finished_at: null });
+  const t = get('SELECT goal_id FROM tasks WHERE id=?', taskId);
+  if (t.goal_id) update('goals', t.goal_id, { status: 'running' });
+  tick();
+}
+
+export function cancelGoal(officeId, goalId) {
+  for (const t of all("SELECT id FROM tasks WHERE goal_id=? AND status NOT IN ('done','failed','cancelled')", goalId)) cancelTask(officeId, t.id);
+  update('goals', goalId, { status: 'cancelled', finished_at: now() });
+  changed();
+}
+
+export function stopEmployee(officeId, employeeId) {
+  for (const t of all("SELECT id FROM tasks WHERE employee_id=? AND status='running'", employeeId)) cancelTask(officeId, t.id);
+  chatControllers.get(employeeId)?.abort();
+}
+
+export function setPaused(officeId, employeeId, paused) {
+  update('employees', employeeId, { paused: paused ? 1 : 0 });
+  if (paused) stopEmployee(officeId, employeeId);
+  setEmp(employeeId, paused ? 'paused' : 'idle');
+  tick();
+}
+
+export function emergencyStop(officeId, on) {
+  setSetting(officeId, 'emergency_stop', !!on);
+  if (on) {
+    for (const t of all("SELECT id FROM tasks WHERE office_id=? AND status IN ('running','reviewing')", officeId)) {
+      controllers.get(t.id)?.abort();
+      update('tasks', t.id, { status: 'pending' });
+    }
+    for (const [, c] of chatControllers) c.abort();
+    run("UPDATE employees SET status='offline', status_detail='Oficina detenida' WHERE office_id=?", officeId);
+    log(officeId, { kind: 'stop', text: '🛑 Parada de emergencia: toda la actividad detenida' });
+  } else {
+    run("UPDATE employees SET status=CASE WHEN paused=1 THEN 'paused' ELSE 'idle' END, status_detail=NULL WHERE office_id=?", officeId);
+    log(officeId, { kind: 'info', text: '▶️ Oficina reanudada' });
+    tick();
+  }
+  changed();
+}
+
+// ---------- 8. Automatizaciones ----------
+export function nextRun(a, from = new Date()) {
+  const d = new Date(from);
+  if (a.schedule_kind === 'every') return new Date(d.getTime() + Math.max(5, a.every_minutes || 60) * 60000).toISOString();
+  const [h, m] = String(a.at_time || '09:00').split(':').map(Number);
+  const n = new Date(d); n.setHours(h, m || 0, 0, 0);
+  if (a.schedule_kind === 'weekly') {
+    const wd = Number(a.weekday ?? 1);
+    let add = (wd - n.getDay() + 7) % 7;
+    if (add === 0 && n <= d) add = 7;
+    n.setDate(n.getDate() + add);
+    return n.toISOString();
+  }
+  if (n <= d) n.setDate(n.getDate() + 1);
+  return n.toISOString();
+}
+
+function automationTick() {
+  const due = all("SELECT * FROM automations WHERE enabled=1 AND next_run IS NOT NULL AND next_run <= ?", now());
+  for (const a of due) {
+    update('automations', a.id, { last_run: now(), next_run: nextRun(a) });
+    if (getSetting(a.office_id, 'emergency_stop', false)) continue;
+    const emp = a.employee_id ? get('SELECT * FROM employees WHERE id=?', a.employee_id) : null;
+    log(a.office_id, { kind: 'automation', text: `⏰ Automatización: ${a.name}` });
+    if (!emp || emp.is_director) createGoal(a.office_id, { text: a.prompt, project_id: a.project_id, source: 'automation' });
+    else {
+      insert('tasks', { office_id: a.office_id, project_id: a.project_id, title: a.name, description: a.prompt, employee_id: emp.id, importance: 'low', needs_tools: true, status: 'pending' });
+      tick();
+    }
+  }
+}
+
+// ---------- arranque ----------
+export function recover() {
+  const n = run("UPDATE tasks SET status='pending' WHERE status IN ('running','reviewing')").changes;
+  run("UPDATE employees SET status=CASE WHEN paused=1 THEN 'paused' ELSE 'idle' END, status_detail=NULL WHERE status NOT IN ('needs_approval')");
+  for (const g of all("SELECT id, office_id FROM goals WHERE status IN ('planning','reporting')")) {
+    const st = get('SELECT status FROM goals WHERE id=?', g.id).status;
+    if (st === 'planning') planGoal(g.office_id, g.id).catch(() => {});
+    else { update('goals', g.id, { status: 'running' }); checkGoal(g.office_id, g.id); }
+  }
+  for (const a of all('SELECT * FROM automations WHERE enabled=1 AND next_run IS NULL')) update('automations', a.id, { next_run: nextRun(a) });
+  if (n) console.log(`  ${n} tarea(s) interrumpidas vuelven a la cola`);
+}
+
+export function start() {
+  recover();
+  setInterval(tick, 2500).unref();
+  setInterval(automationTick, 30000).unref();
+  automationTick();
+}
