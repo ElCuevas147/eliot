@@ -157,11 +157,12 @@ const empName = id => S?.employees.find(e => e.id === id)?.name || '—';
 const SKELETON = {
   director: () => `
     <h2>Despacho de ELIOT</h2>
-    <p class="muted small">Cuéntale a ELIOT lo que quieres conseguir. Él lo divide en tareas, elige a quién se las da y qué IA usa cada uno (la más barata que sirva), revisa el trabajo y te presenta un informe.</p>
+    <p class="muted small">Pregúntale lo que quieras o encárgale un trabajo. Si es una pregunta te contesta él; si es trabajo, lo reparte entre el equipo eligiendo la IA más barata que sirva, revisa el resultado y te presenta un informe.</p>
+    ${S.projects.length ? '' : '<div class="card alert small">Todavía no hay proyectos en tu oficina, así que ELIOT no ve tus carpetas. <button class="btn sm gold" data-action="import-folders">📂 Importar mis carpetas</button></div>'}
     <div class="card compose">
-      <textarea id="goalText" placeholder="Ej.: Prepara una campaña para conseguir nuevos comercios para Tarjeta Local"></textarea>
+      <textarea id="goalText" placeholder="Escribe a ELIOT… Ej.: ¿Qué hay en el proyecto de la web de Raúl?  ·  Revisa el SEO de la home y propón mejoras"></textarea>
       <div class="row" style="margin-top:8px">
-        <select id="goalProject" class="grow">${projectOptions()}</select>
+        <select id="goalProject" class="grow">${projectOptions('', 'Toda la oficina')}</select>
         <select id="goalImportance" title="Importante = usa el mejor modelo (Opus)"><option value="normal">Normal</option><option value="critical">Importante ⭐</option></select>
         <button class="btn gold" data-action="send-goal">Encargar</button>
       </div>
@@ -179,7 +180,7 @@ const SKELETON = {
     <div class="card" id="taskList"></div>`,
   activity: () => `<h2>Actividad en directo</h2><div class="log" id="activityLog"></div>`,
   costs: () => `<div id="costView"></div>`,
-  projects: () => `<div class="row between"><h2>Proyectos</h2><button class="btn sm gold" data-action="new-project">＋ Nuevo proyecto</button></div>
+  projects: () => `<div class="row between"><h2>Proyectos</h2><div class="row"><button class="btn sm" data-action="import-folders">📂 Importar carpetas</button><button class="btn sm gold" data-action="new-project">＋ Nuevo proyecto</button></div></div>
     <p class="muted small">Cada proyecto puede apuntar a una carpeta real de este ordenador. Los empleados trabajan dentro de ella y dejan sus entregables en <code>ELIOT-entregables/</code>.</p><div id="projectList"></div>`,
   automations: () => `<div class="row between"><h2>Automatizaciones</h2><button class="btn sm gold" data-action="new-automation">＋ Nueva</button></div>
     <p class="muted small">Trabajo programado (informes, revisiones, recordatorios). <b>Solo se ejecutan mientras ELIOT está abierto</b> en este ordenador; si estaba apagado, se hacen al volver a abrirlo.</p><div id="autoList"></div>`,
@@ -196,11 +197,12 @@ const LIVE = {
       const proj = S.projects.find(p => p.id === g.project_id);
       return `<div class="card ${g.status === 'needs_info' ? 'alert' : ''}">
         <div class="row between"><span class="badge s-${g.status}">${GOAL_ST[g.status] || g.status}</span><span class="faint small">${when(g.created_at)}${g.source === 'automation' ? ' · ⏰' : ''}</span></div>
-        <div style="margin:6px 0">${esc(g.text)}</div>
+        <div style="margin:6px 0"><b>Tú:</b> ${esc(g.text)}</div>
+        ${g.last_reply ? `<div class="msg" style="max-width:100%;margin:6px 0"><div class="who">ELIOT</div><div class="md">${md(g.last_reply.length > 900 ? g.last_reply.slice(0, 900) + '…' : g.last_reply)}</div></div>` : g.status === 'planning' ? '<div class="typing small">ELIOT está pensando…</div>' : ''}
         <div class="small muted">${proj ? '📁 ' + esc(proj.name) + ' · ' : ''}${g.importance === 'critical' ? '⭐ Importante · ' : ''}${ts.length ? `${done}/${ts.length} tareas` : ''}</div>
         ${ts.length ? `<div class="progress"><i style="width:${Math.round(done / ts.length * 100)}%"></i></div>` : ''}
         ${g.status === 'needs_info' ? `<div class="row" style="margin-top:8px"><input type="text" class="grow" id="ans${g.id}" placeholder="Responde a ELIOT…"><button class="btn gold sm" data-action="answer-goal" data-id="${g.id}">Responder</button></div>` : ''}
-        <div class="row" style="margin-top:8px"><button class="btn sm" data-action="view-goal" data-id="${g.id}">${g.report ? '📋 Ver informe' : 'Ver detalle'}</button>
+        <div class="row" style="margin-top:8px">${ts.length || g.report !== g.last_reply ? `<button class="btn sm" data-action="view-goal" data-id="${g.id}">${ts.length && g.report ? '📋 Ver informe' : 'Ver detalle'}</button>` : ''}
         ${['planning', 'running', 'needs_info'].includes(g.status) ? `<button class="btn sm ghost" data-action="cancel-goal" data-id="${g.id}">Cancelar</button>` : ''}</div>
       </div>`;
     }).join('');
@@ -233,7 +235,7 @@ const LIVE = {
         <div class="small muted" style="margin:4px 0">${esc(p.description || '')}</div>
         <div class="small faint">${p.folder ? esc(p.folder) : 'Carpeta automática en ~/ELIOT-proyectos'}</div>
         <div class="row" style="margin-top:8px"><button class="btn sm gold" data-action="goal-for-project" data-id="${p.id}">Encargar algo</button><button class="btn sm" data-action="open-project" data-id="${p.id}">Abrir carpeta</button><button class="btn sm" data-action="edit-project" data-id="${p.id}">Editar</button><button class="btn sm ghost" data-action="focus-project" data-id="${p.id}">Ver en la oficina</button></div></div>`;
-    }).join('') || '<div class="empty">Aún no hay proyectos.</div>';
+    }).join('') || '<div class="empty">Aún no hay proyectos.<br><br><button class="btn gold" data-action="import-folders">📂 Importar mis carpetas</button></div>';
   },
   automations() {
     const L = $('#autoList'); if (!L) return;
@@ -461,6 +463,7 @@ function projectForm(p = {}) {
     <div class="field"><label>Carpeta en este ordenador</label><div class="row"><input type="text" id="p_folder" class="grow" value="${esc(p.folder || '')}" placeholder="Vacío = carpeta automática"><button class="btn sm" data-action="pick-folder" data-target="p_folder">Elegir…</button></div>
       <small>Si eliges la carpeta de un proyecto que ya tienes (una web, una app…), los empleados trabajarán sobre ella.</small></div>
     <div id="folderPicker"></div>
+    <div id="projErr" class="card alert hidden"></div>
     <div class="row" style="margin-top:12px"><button class="btn gold" data-action="save-project" data-id="${p.id || ''}">Guardar</button>${p.id ? `<button class="btn sm danger" data-action="del-project" data-id="${p.id}">Quitar proyecto</button>` : ''}</div>`);
 }
 
@@ -498,11 +501,12 @@ function employeeForm() {
 let W = {};
 async function wizard(b, step = 1) {
   $('#modal').dataset.locked = W.allowClose ? '' : '1';
-  if (step === 1) W = { owner: W.owner || b?.user || '', name: '', template: 'empresa', projects: [], engines: b?.engines || W.engines, allowClose: W.allowClose };
+  if (!W.started) W = { started: true, owner: b?.user || '', name: '', template: 'empresa', projects: [], engines: b?.engines, allowClose: W.allowClose };
+  if (b?.engines) W.engines = b.engines;
   const steps = `<div class="steps">${[1, 2, 3, 4].map(i => `<i class="${i <= step ? 'on' : ''}"></i>`).join('')}</div>`;
   if (step === 1) modal(`<h1>Bienvenido a ELIOT</h1><p class="muted">Tu oficina virtual de inteligencia artificial. Vamos a prepararla para este ordenador en 4 pasos.</p>${steps}
     <div class="field"><label>¿Cómo te llamas?</label><input type="text" id="w_owner" value="${esc(W.owner)}"></div>
-    <div class="field"><label>Nombre de tu oficina / empresa</label><input type="text" id="w_name" placeholder="Bestep, Tarjeta Local, …"></div>
+    <div class="field"><label>Nombre de tu oficina / empresa</label><input type="text" id="w_name" value="${esc(W.name || '')}" placeholder="Bestep, Tarjeta Local, …"></div>
     <div class="row"><div class="grow"></div>${W.allowClose ? '<button class="btn ghost" data-action="wiz-cancel">Cancelar</button>' : ''}<button class="btn gold" data-action="wiz" data-step="2">Siguiente →</button></div>`);
   if (step === 2) modal(`<h1>Tus inteligencias artificiales</h1><p class="muted">Esto es lo que he encontrado en este ordenador. Cada IA usa tu propia cuenta.</p>${steps}
     <div id="wizEngines">${W.engines.map(e => `<div class="card engine-card"><span style="font-size:20px">${e.available ? '🟢' : '⚪'}</span><div><b>${esc(e.label)}</b><div class="small muted">${esc(e.note)}</div></div><span></span></div>`).join('')}</div>
@@ -522,13 +526,32 @@ async function wizard(b, step = 1) {
 
 // ---------- acciones ----------
 const val = id => $('#' + id)?.value?.trim() ?? '';
+async function importFolders(dir) {
+  const f = await api('folders?dir=' + encodeURIComponent(dir || ''));
+  const have = new Set(S.projects.map(p => p.folder));
+  modal(`<div class="row between"><h1>Importar carpetas</h1><button class="btn ghost" data-action="close-modal">✕</button></div>
+    <p class="muted small">Marca las carpetas de tus proyectos y pulsa Importar. Cada una se convierte en un proyecto y los empleados trabajarán dentro de ella. No se mueve ni se borra nada.</p>
+    <div class="pill-row" style="margin-bottom:8px">${f.shortcuts.map(s => `<button data-action="import-browse" data-path="${esc(s)}">${esc(s.split(/[\\/]/).pop())}</button>`).join('')}<button data-action="import-browse" data-path="${esc(f.parent)}">⬆️ Subir</button></div>
+    <div class="small faint" style="margin-bottom:6px">📂 ${esc(f.dir)}</div>
+    <div class="folder-list checks" style="max-height:420px">${f.items.map(i => `<label style="padding:6px 10px;border-bottom:1px solid var(--line)"><input type="checkbox" class="imp" value="${esc(i.path)}" ${have.has(i.path) ? 'disabled checked' : ''}> <span class="grow">📁 ${esc(i.name)}${have.has(i.path) ? ' <span class="faint">(ya añadido)</span>' : ''}</span><a href="#" data-action="import-browse" data-path="${esc(i.path)}" class="small">abrir ›</a></label>`).join('')}</div>
+    <div class="row" style="margin-top:12px"><div class="grow"></div><button class="btn gold" data-action="import-do">Importar seleccionadas</button></div>`, true);
+}
+
 const ACTIONS = {
+  'import-folders': () => importFolders(S.dataDir ? '' : ''),
+  'import-browse': el => importFolders(el.dataset.path),
+  'import-do': async () => {
+    const sel = [...document.querySelectorAll('.imp:checked:not(:disabled)')].map(x => x.value);
+    if (!sel.length) return toast('Marca al menos una carpeta', true);
+    for (const folder of sel) await post('projects', { name: folder.split(/[\\/]/).pop(), folder });
+    closeModal(); toast(`✅ ${sel.length} proyecto(s) importado(s)`); refresh();
+  },
   'tab': el => switchTab(el.dataset.tab),
   'new-goal': () => { switchTab('director'); setTimeout(() => $('#goalText')?.focus(), 50); },
   'send-goal': async () => {
     const text = val('goalText'); if (!text) return toast('Escribe qué quieres conseguir', true);
     await post('goals', { text, project_id: Number(val('goalProject')) || null, importance: val('goalImportance') });
-    $('#goalText').value = ''; toast('ELIOT está organizando el trabajo…'); refresh();
+    $('#goalText').value = ''; refresh();
   },
   'answer-goal': async el => { const t = val('ans' + el.dataset.id); if (!t) return; await post(`goals/${el.dataset.id}/answer`, { text: t }); refresh(); },
   'cancel-goal': async el => { if (confirm('¿Cancelar este encargo y detener sus tareas?')) { await post(`goals/${el.dataset.id}/cancel`); refresh(); } },
@@ -577,7 +600,8 @@ const ACTIONS = {
   'save-project': async el => {
     const b = { name: val('p_name'), description: $('#p_desc').value, objectives: $('#p_obj').value, instructions: $('#p_inst').value, folder: val('p_folder') || null };
     if (!b.name) return toast('Pon un nombre', true);
-    try { el.dataset.id ? await patch(`projects/${el.dataset.id}`, b) : await post('projects', b); closeModal(); refresh(); } catch (e) { toast(e.message, true); }
+    try { el.dataset.id ? await patch(`projects/${el.dataset.id}`, b) : await post('projects', b); closeModal(); toast('✅ Proyecto guardado: ' + esc(b.name)); refresh(); }
+    catch (e) { $('#projErr').classList.remove('hidden'); $('#projErr').innerHTML = `⚠️ ${esc(e.message)}<br><span class="small muted">Pulsa «Elegir…» para seleccionar la carpeta en vez de escribirla.</span>`; }
   },
   'del-project': async el => { if (confirm('¿Quitar el proyecto de ELIOT? (No se borra ningún archivo)')) { await del(`projects/${el.dataset.id}`); closeModal(); refresh(); } },
   'open-project': el => post(`projects/${el.dataset.id}/open`),
@@ -618,7 +642,7 @@ const ACTIONS = {
     modal(`<div class="row between"><h1>Historial de cambios</h1><button class="btn ghost" data-action="close-modal">✕</button></div>${c.map(x => `<div class="card small"><b>${esc(x.entity)} #${x.entity_id} · ${esc(x.field)}</b> <span class="faint">${when(x.created_at)}</span><div class="muted">Antes: ${esc(x.old_value || '—').slice(0, 200)}</div><div>Ahora: ${esc(x.new_value || '—').slice(0, 200)}</div></div>`).join('') || '<div class="empty">Sin cambios</div>'}`, true);
   },
   'switch-office': () => { const v = Number($('#officeSwitch').value); if (v) { localStorage.setItem('eliot.office', v); location.reload(); } },
-  'new-office': async () => { W = { allowClose: true }; const b = await api('bootstrap'); wizard(b); },
+  'new-office': async () => { W = { allowClose: true, started: false }; const b = await api('bootstrap'); wizard(b); },
   'wiz-cancel': () => { delete $('#modal').dataset.locked; closeModal(); },
   'wiz': el => {
     const step = Number(el.dataset.step);
@@ -627,7 +651,7 @@ const ACTIONS = {
     wizard(null, step);
   },
   'wiz-detect': async () => { await post('engines/refresh').catch(() => {}); const b = await api('bootstrap'); W.engines = b.engines; wizard(null, 2); },
-  'wiz-add-proj': () => { if (!val('w_pname')) return; W.projects.push({ name: val('w_pname'), folder: val('w_pfolder') || null }); wizard(null, 4); },
+  'wiz-add-proj': () => { if (!val('w_pname') && val('w_pfolder')) $('#w_pname').value = val('w_pfolder').split(/[\\/]/).pop(); if (!val('w_pname')) return toast('Escribe un nombre o elige una carpeta', true); W.projects.push({ name: val('w_pname'), folder: val('w_pfolder') || null }); wizard(null, 4); },
   'wiz-del-proj': el => { W.projects.splice(Number(el.dataset.i), 1); wizard(null, 4); },
   'wiz-finish': async () => {
     if (val('w_pname')) W.projects.push({ name: val('w_pname'), folder: val('w_pfolder') || null });

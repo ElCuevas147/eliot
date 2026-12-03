@@ -76,7 +76,7 @@ function systemFor(officeId, emp, project) {
 }
 
 // Ejecuta una llamada a una IA eligiendo motor/modelo y registrando el gasto real.
-async function callAI(officeId, { emp, tier, needsTools, prompt, system, cwd, task, goalId, projectId, signal, onEvent, resume }) {
+async function callAI(officeId, { emp, tier, needsTools, prompt, system, cwd, task, goalId, projectId, signal, onEvent, resume, addDirs }) {
   const exclude = [];
   for (let attempt = 0; attempt < 3; attempt++) {
     const pick = choose(officeId, { tier, needsTools, enginePref: emp?.engine_pref, modelOverride: emp?.model_override, exclude });
@@ -88,7 +88,7 @@ async function callAI(officeId, { emp, tier, needsTools, prompt, system, cwd, ta
     const res = await engines[pick.engine].run({
       prompt, system, model: pick.model, cwd, signal, onEvent, timeoutMs,
       tools: needsTools ? t.tools : [], allow: needsTools ? t.allow : [], deny: t.deny,
-      resume: pick.engine === 'claude' ? resume : null,
+      resume: pick.engine === 'claude' ? resume : null, addDirs,
     });
     res.engine = pick.engine; res.model = res.model || pick.model || 'por defecto'; res.reason = pick.reason;
     if (res.tokens_in || res.tokens_out || res.cost_usd) {
@@ -104,6 +104,24 @@ async function callAI(officeId, { emp, tier, needsTools, prompt, system, cwd, ta
     return res;
   }
   return { ok: false, error: 'Todas las IAs disponibles están en su límite de uso.' };
+}
+
+// Lo que ELIOT sabe de la oficina: proyectos, carpetas y qué hay dentro.
+function listDir(dir, n = 40) {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true }).filter(d => !d.name.startsWith('.') && d.name !== 'node_modules')
+      .slice(0, n).map(d => d.name + (d.isDirectory() ? '/' : '')).join(', ');
+  } catch (e) { return '(no se puede leer: ' + e.code + ')'; }
+}
+function officeContext(officeId, project) {
+  const projects = all('SELECT * FROM projects WHERE office_id=? ORDER BY id', officeId);
+  const active = all("SELECT t.title, t.status, e.name FROM tasks t LEFT JOIN employees e ON e.id=t.employee_id WHERE t.office_id=? AND t.status NOT IN ('done','failed','cancelled') LIMIT 15", officeId);
+  return [
+    `Proyectos de la oficina (${projects.length}):`,
+    projects.length ? projects.map(p => `- ${p.name}${p.folder ? ` — carpeta: ${p.folder}` : ''}${p.description ? ` — ${p.description}` : ''}${p.folder ? `\n  Contenido: ${listDir(p.folder)}` : ''}`).join('\n') : '- (ninguno todavía; el propietario puede añadirlos en la pestaña Proyectos)',
+    project ? `\nEl propietario ha elegido el proyecto: ${project.name}${project.folder ? ` (estás trabajando dentro de su carpeta y puedes leer sus archivos)` : ''}.` : '\nNo ha elegido un proyecto concreto: puedes leer los archivos de cualquiera de las carpetas de arriba si lo necesitas.',
+    active.length ? `\nTrabajo en curso:\n${active.map(t => `- ${t.title} (${t.name}, ${t.status})`).join('\n')}` : '',
+  ].join('\n');
 }
 
 // ---------- 1. El director planifica un objetivo ----------
@@ -124,39 +142,54 @@ export async function planGoal(officeId, goalId) {
   const maxTasks = getSetting(officeId, 'max_tasks_per_goal', 8);
   const history = all('SELECT role, text FROM messages WHERE goal_id=? ORDER BY id', goalId).map(m => `${m.role === 'owner' ? 'Propietario' : 'ELIOT'}: ${m.text}`).join('\n');
 
-  setEmp(dir.id, 'thinking', 'Planificando: ' + goal.text.slice(0, 60));
-  const prompt = `Eres ELIOT, director general. El propietario te ha hecho este encargo:
+  const asked = all("SELECT COUNT(*) n FROM approvals WHERE goal_id=? AND kind='question'", goalId)[0].n;
+  setEmp(dir.id, 'thinking', 'Pensando: ' + goal.text.slice(0, 60));
+  const prompt = `Eres ELIOT, director general de esta oficina. El propietario te ha escrito:
 
 """${goal.text}"""
-${history.split('\n').length > 1 ? `\nConversación sobre este encargo:\n${history}\n` : ''}
-${project ? `Proyecto: ${project.name}. ${project.description || ''} ${project.objectives || ''}` : 'Sin proyecto concreto.'}
+${history.split('\n').length > 1 ? `\nConversación previa sobre esto:\n${history}\n` : ''}
+${officeContext(officeId, project)}
 
 Tu equipo (no te incluyas):
 ${staff.map(s => `- id ${s.id}: ${s.name}, ${s.role} (${s.dept}). ${s.specialty}. Herramientas: ${parseJSON(s.tools, []).join(', ')}${s.paused ? ' [EN PAUSA]' : ''}`).join('\n')}
 
-Divide el encargo en tareas concretas y asígnalas. Reglas:
+Decide qué hacer:
+A) Si es una pregunta, un saludo o algo que puedes contestar tú mismo con la información de arriba (o leyendo los archivos del proyecto), contesta directamente en "respuesta" y deja "tareas" vacío. No crees tareas para charlar.
+B) Si es un trabajo, divídelo en tareas y asígnalas:
 - Usa SOLO los empleados necesarios (una tarea si basta con una). Máximo ${maxTasks} tareas.
 - Si una tarea necesita el resultado de otra, indícalo en "depende_de".
 - "importancia": "low" para redactar/resumir/formatear cosas simples, "normal" para la mayoría, "critical" SOLO si un error sería caro (decisiones de negocio importantes, código en producción, dinero). Esto decide qué modelo se usa y cuánto cuesta.
 - "necesita_herramientas": true si debe buscar en internet, leer o crear archivos; false si es solo redactar texto con lo que ya tiene.
-- "requiere_aprobacion": true si la tarea implica algo irreversible, publicar, contactar a terceros, gastar dinero o tocar algo en producción.
-- Si te falta información imprescindible para empezar, no inventes: pon las preguntas en "preguntas" y deja "tareas" vacío.
+- "requiere_aprobacion": true si implica algo irreversible, publicar, contactar a terceros, gastar dinero o tocar algo en producción.
+C) Solo si te falta algo IMPRESCINDIBLE y no puedes suponerlo de forma razonable, pregunta en "preguntas" (máximo 2, concretas).${asked ? ' Ya has preguntado antes: ahora NO vuelvas a preguntar; avanza con suposiciones razonables y dilas en el resumen.' : ' Prefiere avanzar con suposiciones razonables (y decirlas) antes que preguntar.'}
 
 Responde SOLO con JSON:
-{"resumen":"qué has entendido y cómo lo vas a organizar (2-3 frases)","preguntas":[],"tareas":[{"ref":"t1","titulo":"","descripcion":"instrucciones claras y completas para el empleado","empleado_id":0,"depende_de":[],"importancia":"normal","necesita_herramientas":true,"requiere_aprobacion":false,"resultado_esperado":""}]}`;
+{"respuesta":"","resumen":"qué has entendido y cómo lo organizas (2-3 frases)","preguntas":[],"tareas":[{"ref":"t1","titulo":"","descripcion":"instrucciones claras y completas para el empleado","empleado_id":0,"depende_de":[],"importancia":"normal","necesita_herramientas":true,"requiere_aprobacion":false,"resultado_esperado":""}]}`;
 
-  const res = await callAI(officeId, { emp: { ...dir, tools: '[]' }, tier: maxTier('normal', goal.importance), needsTools: false,
-    prompt, system: systemFor(officeId, dir, project), cwd: workspaceFor(officeId, project), goalId, projectId: goal.project_id });
+  const folders = all('SELECT folder FROM projects WHERE office_id=? AND folder IS NOT NULL', officeId).map(r => r.folder);
+  const cwd = project ? workspaceFor(officeId, project) : (folders[0] || workspaceFor(officeId, null));
+  const res = await callAI(officeId, { emp: { ...dir, tools: JSON.stringify(['leer']) }, tier: maxTier('normal', goal.importance), needsTools: folders.length > 0,
+    prompt, system: systemFor(officeId, dir, project), cwd, addDirs: project ? [] : folders, goalId, projectId: goal.project_id,
+    onEvent: ev => { if (ev.kind === 'tool') setEmp(dir.id, 'working', `${ev.name}${ev.detail ? ': ' + ev.detail : ''}`); } });
   setEmp(dir.id, 'idle');
   if (!res.ok) {
     update('goals', goalId, { status: 'failed', report: 'No se pudo planificar: ' + res.error });
+    insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text: '⚠️ No he podido ponerme con esto: ' + res.error });
     log(officeId, { goal_id: goalId, employee_id: dir.id, kind: 'error', text: 'No se pudo planificar: ' + res.error });
     return;
   }
   const plan = extractJSON(res.text);
   if (!plan) {
-    update('goals', goalId, { status: 'failed', report: 'El director no devolvió un plan válido.\n\n' + res.text });
-    log(officeId, { goal_id: goalId, kind: 'error', text: 'Plan no válido' });
+    // No devolvió JSON: lo tratamos como respuesta directa
+    update('goals', goalId, { status: 'done', report: res.text, finished_at: now() });
+    insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text: res.text });
+    return;
+  }
+  if (plan.respuesta && !(plan.tareas || []).length) {
+    update('goals', goalId, { status: 'done', plan: JSON.stringify(plan), report: plan.respuesta, finished_at: now() });
+    insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text: plan.respuesta });
+    log(officeId, { goal_id: goalId, employee_id: dir.id, kind: 'plan', text: 'ELIOT te ha respondido' });
+    emit('notify', { title: 'ELIOT te responde', text: String(plan.respuesta).slice(0, 140) });
     return;
   }
   update('goals', goalId, { plan: JSON.stringify(plan) });
@@ -502,6 +535,8 @@ export function retryTask(officeId, taskId) {
 export function cancelGoal(officeId, goalId) {
   for (const t of all("SELECT id FROM tasks WHERE goal_id=? AND status NOT IN ('done','failed','cancelled')", goalId)) cancelTask(officeId, t.id);
   update('goals', goalId, { status: 'cancelled', finished_at: now() });
+  run("UPDATE approvals SET status='cancelled', decided_at=? WHERE goal_id=? AND status='pending'", now(), goalId);
+  setEmp(director(officeId)?.id, 'idle');
   changed();
 }
 
@@ -569,6 +604,7 @@ function automationTick() {
 
 // ---------- arranque ----------
 export function recover() {
+  run("UPDATE approvals SET status='cancelled' WHERE status='pending' AND goal_id IN (SELECT id FROM goals WHERE status IN ('cancelled','done','failed')) AND kind='question'");
   const n = run("UPDATE tasks SET status='pending' WHERE status IN ('running','reviewing')").changes;
   run("UPDATE employees SET status=CASE WHEN paused=1 THEN 'paused' ELSE 'idle' END, status_detail=NULL WHERE status NOT IN ('needs_approval')");
   for (const g of all("SELECT id, office_id FROM goals WHERE status IN ('planning','reporting')")) {
@@ -576,6 +612,7 @@ export function recover() {
     if (st === 'planning') planGoal(g.office_id, g.id).catch(() => {});
     else { update('goals', g.id, { status: 'running' }); checkGoal(g.office_id, g.id); }
   }
+  run("UPDATE employees SET status='idle', status_detail=NULL WHERE status='needs_approval' AND id NOT IN (SELECT employee_id FROM approvals WHERE status='pending' AND employee_id IS NOT NULL)");
   for (const a of all('SELECT * FROM automations WHERE enabled=1 AND next_run IS NULL')) update('automations', a.id, { next_run: nextRun(a) });
   if (n) console.log(`  ${n} tarea(s) interrumpidas vuelven a la cola`);
 }

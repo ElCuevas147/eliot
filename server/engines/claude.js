@@ -50,6 +50,7 @@ export function run(opts) {
       '--append-system-prompt-file', sys.f,
       '--tools', tools,
     ];
+    for (const d of opts.addDirs || []) if (d && fs.existsSync(d)) args.push('--add-dir', d);
     if (opts.resume) args.push('--resume', opts.resume);
 
     const cwd = opts.cwd && fs.existsSync(opts.cwd) ? opts.cwd : os.homedir();

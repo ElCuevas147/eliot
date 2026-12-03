@@ -50,7 +50,7 @@ function snapshot(officeId) {
     employees: all('SELECT * FROM employees WHERE office_id=? ORDER BY is_director DESC, department_id, id', officeId)
       .map(e => ({ ...e, tools: parseJSON(e.tools, []), approval_tools: parseJSON(e.approval_tools, []) })),
     projects: all('SELECT * FROM projects WHERE office_id=? ORDER BY id', officeId),
-    goals: all('SELECT * FROM goals WHERE office_id=? ORDER BY id DESC LIMIT 40', officeId),
+    goals: all(`SELECT g.*, (SELECT text FROM messages m WHERE m.goal_id=g.id AND m.role='employee' ORDER BY m.id DESC LIMIT 1) AS last_reply FROM goals g WHERE office_id=? ORDER BY id DESC LIMIT 40`, officeId),
     tasks: all(`SELECT * FROM tasks WHERE office_id=? AND (status NOT IN ('done','failed','cancelled') OR id IN (SELECT id FROM tasks WHERE office_id=? ORDER BY id DESC LIMIT 80)) ORDER BY id DESC`, officeId, officeId)
       .map(t => ({ ...t, depends_on: parseJSON(t.depends_on, []), files: parseJSON(t.files, []), result: t.result ? t.result.slice(0, 600) : null })),
     approvals: all("SELECT * FROM approvals WHERE office_id=? AND status='pending' ORDER BY id DESC", officeId),
