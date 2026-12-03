@@ -235,6 +235,13 @@ async function api(req, res, url) {
         changes: all("SELECT * FROM changes WHERE entity='employee' AND entity_id=? ORDER BY id DESC LIMIT 50", id),
         activity: all('SELECT * FROM activity WHERE employee_id=? ORDER BY id DESC LIMIT 60', id),
         cost: get("SELECT COALESCE(SUM(cost_usd),0) c, COUNT(*) n FROM usage WHERE employee_id=? AND strftime('%Y-%m',created_at)=strftime('%Y-%m','now')", id),
+        today: (() => {
+          const day = new Date().toISOString().slice(0, 10);
+          const rows = all("SELECT status, started_at, finished_at FROM tasks WHERE employee_id=? AND started_at IS NOT NULL AND substr(started_at,1,10)=?", id, day);
+          const ts = v => new Date(v.includes('T') ? v : v.replace(' ', 'T') + 'Z').getTime();
+          return { done: rows.filter(r => r.status === 'done').length,
+            seconds: rows.reduce((s, r) => s + Math.max(0, ((r.finished_at ? ts(r.finished_at) : (['running', 'reviewing'].includes(r.status) ? Date.now() : ts(r.started_at))) - ts(r.started_at)) / 1000), 0) };
+        })(),
         stats: get("SELECT SUM(status='done') done, SUM(status='failed') failed, COUNT(*) total FROM tasks WHERE employee_id=?", id) });
     }
     if (!seg[2] && m === 'PATCH') {

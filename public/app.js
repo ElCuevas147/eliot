@@ -1,5 +1,6 @@
 // Interfaz de ELIOT. Todo lo que se muestra viene del servidor (datos reales).
 import { Office, STATUS } from './office.js';
+import { elapsed } from './office3d.js';
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -17,6 +18,26 @@ function readOffice() {
   try { return Number(localStorage.getItem('eliot.office') || 0); } catch { return 0; }
 }
 let officeId = readOffice();
+// ---------- tema claro / oscuro ----------
+const THEME_ICON = {
+  auto: '<svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M12 3a9 9 0 1 0 0 18V3Z"/><circle cx="12" cy="12" r="8.2" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>',
+  light: '<svg viewBox="0 0 24 24" width="18" height="18"><circle cx="12" cy="12" r="4.2" fill="currentColor"/><g stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/></g></svg>',
+  dark: '<svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/></svg>',
+};
+const THEME_LABEL = { auto: 'automático (como el Mac)', light: 'claro', dark: 'oscuro' };
+const mq = window.matchMedia('(prefers-color-scheme: dark)');
+function themePref() { try { return localStorage.getItem('eliot.theme') || 'auto'; } catch { return 'auto'; } }
+function applyTheme() {
+  const pref = themePref(), dark = pref === 'dark' || (pref === 'auto' && mq.matches);
+  const root = document.documentElement;
+  if (pref === 'auto') delete root.dataset.theme; else root.dataset.theme = pref;
+  root.dataset.resolvedTheme = dark ? 'dark' : 'light';
+  const b = document.getElementById('themeBtn');
+  if (b) { b.innerHTML = THEME_ICON[pref]; b.title = 'Tema: ' + THEME_LABEL[pref] + '. Pulsa para cambiar'; }
+  try { office?.setTheme?.(dark); } catch {}
+}
+mq.addEventListener?.('change', applyTheme);
+applyTheme();
 // Cambiar de oficina: se guarda en la dirección de la página y en el navegador
 function goOffice(id, abrir) {
   try { localStorage.setItem('eliot.office', id); } catch {}
@@ -85,6 +106,7 @@ async function boot() {
   }
   if (!office) office = new Office($('#office'), handlers);
   $('#viewToggle').textContent = view === '3d' ? '2D' : '3D';
+  applyTheme();
   const b = await api('bootstrap');
   if (!b.offices.length) return wizard(b);
   if (!b.offices.find(o => o.id === officeId)) officeId = b.offices[0].id;
@@ -259,7 +281,7 @@ const LIVE = {
     const emps = S.employees.filter(e => e.is_temp !== 2);
     const dir = emps.find(e => e.is_director);
     const stc = e => (STATUS[e.status] || STATUS.idle).color;
-    const busy = e => e.status_detail && !['idle', 'offline'].includes(e.status) ? esc(e.status_detail) : (STATUS[e.status] || STATUS.idle).label;
+    const busy = e => { const t = elapsed(S, e.id); return (e.status_detail && !['idle', 'offline'].includes(e.status) ? esc(e.status_detail) : (STATUS[e.status] || STATUS.idle).label) + (t ? ` · ${t}` : ''); };
     const face = e => `<div class="face" style="background:${esc(e.color || '#64748b')};--st:${stc(e)}">${esc((e.name || '?')[0])}</div>`;
     const person = (e, sub) => `<div class="person ${sub ? 'sub' : ''}" data-action="open-emp" data-id="${e.id}">${face(e)}<div><div class="nm">${esc(e.name)}${e.is_head ? '<span class="tag">jefe</span>' : ''}${e.is_temp ? '<span class="tag">temporal</span>' : ''}</div><div class="rl">${esc(e.role || '')}</div></div><div class="sd" title="${busy(e)}">${busy(e)}</div></div>`;
     O.innerHTML = `${dir ? `<div class="org-top" data-action="open-emp" data-id="${dir.id}">${face(dir)}<div class="grow"><div class="nm"><b>${esc(dir.name)}</b></div><div class="small muted">Jefe de la oficina · es con quien hablas</div></div><div class="small muted">${busy(dir)}</div></div>` : ''}
@@ -428,6 +450,21 @@ async function openDrawer(id, t) {
   renderDrawerHeader();
   await loadDrawer(true);
 }
+function nowCard(e) {
+  const t = S.tasks.find(x => x.employee_id === e.id && ['running', 'reviewing'].includes(x.status));
+  const queued = S.tasks.filter(x => x.employee_id === e.id && ['pending', 'awaiting_approval'].includes(x.status)).length;
+  const d = drawerData && drawerData.id === e.id ? drawerData : null;
+  const today = d?.today ? `<div class="mini-stats"><span>Hoy: <b>${d.today.done}</b> tareas terminadas</span><span><b>${fmtDur(d.today.seconds)}</b> trabajando</span>${queued ? `<span><b>${queued}</b> en cola</span>` : ''}</div>` : (queued ? `<div class="mini-stats"><span><b>${queued}</b> en cola</span></div>` : '');
+  if (!t) return `<div class="now-card idle"><div class="lbl">${e.status === 'thinking' ? 'Pensando o hablando contigo' : e.status === 'needs_approval' ? 'Esperando tu respuesta' : 'Sin tarea en marcha'}</div>${today}</div>`;
+  const proj = S.projects.find(p => p.id === t.project_id);
+  const parent = t.parent_id ? S.tasks.find(x => x.id === t.parent_id) : null;
+  return `<div class="now-card"><div class="row between"><div class="lbl">${t.status === 'reviewing' ? 'Entregado, en revisión' : 'Trabajando en'}</div><div class="big" id="dTimer" data-emp="${e.id}">${elapsed(S, e.id) || '0 s'}</div></div>
+    <div style="font-weight:600">${esc(t.title)}</div>
+    <div class="small muted">${proj ? esc(proj.name) + ' · ' : ''}${parent ? 'parte de «' + esc(parent.title) + '» · ' : ''}${t.engine ? esc(t.engine) + ' ' + esc(t.model || '') + ' · ' : ''}intento ${t.attempts || 1}</div>
+    <div class="row" style="margin-top:8px"><button class="btn sm" data-action="view-task" data-id="${t.id}">Ver tarea</button><button class="btn sm danger" data-action="cancel-task" data-id="${t.id}">Detener esta tarea</button></div>${today}</div>`;
+}
+function fmtDur(sec = 0) { sec = Math.round(sec); return sec < 60 ? `${sec} s` : sec < 3600 ? `${Math.round(sec / 60)} min` : `${Math.floor(sec / 3600)} h ${Math.round(sec % 3600 / 60)} min`; }
+setInterval(() => { const el = document.getElementById('dTimer'); if (el && S) el.textContent = elapsed(S, Number(el.dataset.emp)) || el.textContent; }, 1000);
 function closeDrawer() { drawerEmp = null; office.selected = null; $('#drawer').classList.add('hidden'); }
 function renderDrawerHeader() {
   const e = S.employees.find(x => x.id === drawerEmp); if (!e) return closeDrawer();
@@ -437,6 +474,7 @@ function renderDrawerHeader() {
     <div class="grow"><div style="font-weight:700;font-size:16px">${esc(e.name)} ${e.is_director ? '👑' : ''}</div>
     <div class="small muted">${e.is_head ? '⭐ Jefe de departamento · ' : ''}${esc(e.role || '')}${dept ? ' · ' + esc(dept.name) : ''}</div>
     ${e.is_head ? `<div class="small faint">Equipo: ${S.employees.filter(x => x.department_id === e.department_id && !x.is_head && x.is_temp !== 2).map(x => esc(x.name)).join(', ') || '—'}</div>` : ''}
+    ${nowCard(e)}
     <div class="small" style="color:${st.color}">● ${st.label}${e.status_detail ? ' — ' + esc(e.status_detail).slice(0, 70) : ''}</div></div>
     <div class="row" style="flex-direction:column;align-items:flex-end;gap:4px">
       <div class="row"><button class="btn sm" data-action="emp-task">＋ Tarea</button>
@@ -447,6 +485,7 @@ function renderDrawerHeader() {
 async function loadDrawer(full) {
   if (!drawerEmp) return;
   drawerData = await api(`employees/${drawerEmp}`);
+  renderDrawerHeader();
   const B = $('#dBody'); if (!B) return;
   const d = drawerData;
   if (drawerTab === 'chat') {
@@ -684,6 +723,7 @@ function openTarget(t) {
 }
 
 const ACTIONS = {
+  'toggle-theme': () => { const order = ['auto', 'light', 'dark']; const next = order[(order.indexOf(themePref()) + 1) % 3]; try { localStorage.setItem('eliot.theme', next); } catch {} applyTheme(); toast('Tema ' + THEME_LABEL[next]); },
   'add-root': () => { const v = val('rootNew'); if (!v) return toast('Escribe o elige una carpeta', true); saveRoots([...(S.settings.roots || []), v]); $('#rootNew').value = ''; },
   'add-home': async () => { const b = await api('bootstrap'); if (confirm(`ELIOT podrá leer toda tu carpeta de usuario (${b.home}). ¿Seguir?`)) saveRoots([...(S.settings.roots || []), b.home]); },
   'del-root': el => saveRoots((S.settings.roots || []).filter(r => r !== el.dataset.path)),
