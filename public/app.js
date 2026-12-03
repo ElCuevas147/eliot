@@ -11,7 +11,18 @@ const GOAL_ST = { planning: 'Planificando', needs_info: 'ELIOT pregunta', runnin
 const TIER = { auto: 'Automático (según la tarea)', low: 'Sencillo (lo más barato)', normal: 'Normal', critical: 'Importante (el mejor modelo)' };
 const IMPORTANCE = { low: 'Sencilla', normal: 'Normal', critical: 'Importante' };
 
-let officeId = Number(localStorage.getItem('eliot.office') || 0);
+function readOffice() {
+  const q = Number(new URLSearchParams(location.search).get('oficina') || 0);
+  if (q) return q;
+  try { return Number(localStorage.getItem('eliot.office') || 0); } catch { return 0; }
+}
+let officeId = readOffice();
+// Cambiar de oficina: se guarda en la dirección de la página y en el navegador
+function goOffice(id) {
+  try { localStorage.setItem('eliot.office', id); } catch {}
+  const u = new URL(location.href); u.searchParams.set('oficina', id);
+  location.href = u.toString();
+}
 let S = null;            // estado actual
 let tab = 'director';
 let drawerEmp = null, drawerTab = 'chat', drawerData = null;
@@ -63,11 +74,27 @@ function md(src = '') {
 
 // ---------- arranque ----------
 async function boot() {
-  office = new Office($('#office'), { onSelect: e => openDrawer(e.id), onSelectDirector: e => { switchTab('director'); openDrawer(e.id); } });
+  const handlers = { onSelect: e => openDrawer(e.id), onSelectDirector: e => { switchTab('director'); openDrawer(e.id); } };
+  let view = localStorage.getItem('eliot.view') || '3d';
+  if (view === '3d') {
+    try {
+      const { Office3D } = await import('./office3d.js');
+      office = new Office3D($('#office'), handlers);
+    } catch (e) { console.error('3D no disponible, uso 2D', e); view = '2d'; }
+  }
+  if (!office) office = new Office($('#office'), handlers);
+  $('#viewToggle').textContent = view === '3d' ? '2D' : '3D';
   const b = await api('bootstrap');
   if (!b.offices.length) return wizard(b);
   if (!b.offices.find(o => o.id === officeId)) officeId = b.offices[0].id;
-  localStorage.setItem('eliot.office', officeId);
+  try { localStorage.setItem('eliot.office', officeId); } catch {}
+  if (new URLSearchParams(location.search).get('oficina') != officeId) { const u = new URL(location.href); u.searchParams.set('oficina', officeId); history.replaceState(null, '', u); }
+  const os = $('#officeSelect');
+  os.innerHTML = b.offices.map(o => `<option value="${o.id}" ${o.id === officeId ? 'selected' : ''}>🏢 ${esc(o.name)}</option>`).join('') + '<option value="new">＋ Nueva oficina…</option>';
+  os.onchange = async () => {
+    if (os.value === 'new') { os.value = String(officeId); W = { allowClose: true, started: false }; return wizard(await api('bootstrap')); }
+    goOffice(Number(os.value));
+  };
   await refresh();
   connect();
   if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
@@ -558,7 +585,7 @@ async function importOfficeFile(file, owner) {
   let json; try { json = JSON.parse(await file.text()); } catch { return toast('Ese archivo no es válido', true); }
   try {
     const r = await api('offices/import', { method: 'POST', body: { blueprint: json, owner } });
-    localStorage.setItem('eliot.office', r.id); location.reload();
+    goOffice(r.id);
   } catch (e) { toast(esc(e.message), true); }
 }
 
@@ -579,7 +606,7 @@ const ACTIONS = {
     if (!confirm('¿Crear esta oficina? Será una oficina nueva y separada en este ordenador (tu oficina actual no cambia).')) return;
     const r = await post(`blueprints/${el.dataset.id}/create`);
     closeModal(); refresh();
-    if (confirm('Oficina creada. ¿Quieres entrar ahora en ella? (Puedes volver a la tuya en Ajustes → Oficinas)')) { localStorage.setItem('eliot.office', r.id); location.reload(); }
+    if (confirm('Oficina creada. ¿Quieres entrar ahora en ella? (Puedes volver con el selector de oficina de arriba)')) goOffice(r.id);
   },
   'bp-del': async el => { if (confirm('¿Eliminar este diseño?')) { await del(`blueprints/${el.dataset.id}`); renderBlueprints(); } },
   'import-folders': () => importFolders(S.dataDir ? '' : ''),
@@ -608,6 +635,7 @@ const ACTIONS = {
   'report-changes': async el => { const n = prompt('¿Qué quieres que cambie ELIOT?'); if (n) { await post(`approvals/${el.dataset.id}`, { approve: true, note: n }); toast('ELIOT prepara las correcciones'); refresh(); } },
   'emergency': async () => { if (confirm('¿Detener TODA la actividad de la oficina ahora?')) { await post('emergency', { on: true }); refresh(); } },
   'resume': async () => { await post('emergency', { on: false }); refresh(); },
+  'toggle-view': () => { localStorage.setItem('eliot.view', (localStorage.getItem('eliot.view') || '3d') === '3d' ? '2d' : '3d'); location.reload(); },
   'zoom-in': () => office.zoom(1.2), 'zoom-out': () => office.zoom(1 / 1.2), 'zoom-fit': () => office.fit(),
   'close-drawer': closeDrawer, 'close-modal': () => { delete $('#modal').dataset.locked; closeModal(); },
   'send-chat': async () => {
@@ -686,7 +714,7 @@ const ACTIONS = {
     const c = await api('changes');
     modal(`<div class="row between"><h1>Historial de cambios</h1><button class="btn ghost" data-action="close-modal">✕</button></div>${c.map(x => `<div class="card small"><b>${esc(x.entity)} #${x.entity_id} · ${esc(x.field)}</b> <span class="faint">${when(x.created_at)}</span><div class="muted">Antes: ${esc(x.old_value || '—').slice(0, 200)}</div><div>Ahora: ${esc(x.new_value || '—').slice(0, 200)}</div></div>`).join('') || '<div class="empty">Sin cambios</div>'}`, true);
   },
-  'switch-office': () => { const v = Number($('#officeSwitch').value); if (v) { localStorage.setItem('eliot.office', v); location.reload(); } },
+  'switch-office': () => { const v = Number($('#officeSwitch').value); if (v) goOffice(v); },
   'new-office': async () => { W = { allowClose: true, started: false }; const b = await api('bootstrap'); wizard(b); },
   'wiz-cancel': () => { delete $('#modal').dataset.locked; closeModal(); },
   'wiz': el => {
@@ -701,7 +729,7 @@ const ACTIONS = {
   'wiz-finish': async () => {
     if (val('w_pname')) W.projects.push({ name: val('w_pname'), folder: val('w_pfolder') || null });
     const r = await api('offices', { method: 'POST', body: { name: W.name || 'Mi oficina', owner: W.owner, template: W.template, projects: W.projects } });
-    localStorage.setItem('eliot.office', r.id); location.reload();
+    goOffice(r.id);
   },
 };
 

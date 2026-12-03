@@ -164,6 +164,26 @@ function retireTemps(officeId, goalId) {
   }
 }
 
+const EMP_UPDATE_FIELDS = { cargo: 'role', especialidad: 'specialty', funciones: 'functions', instrucciones: 'instructions', objetivos: 'objectives' };
+function applyEmployeeUpdates(officeId, goalId, list, staff) {
+  const done = [];
+  for (const u of Array.isArray(list) ? list.slice(0, 20) : []) {
+    const emp = staff.find(s => s.id === Number(u.empleado_id)) && get('SELECT * FROM employees WHERE id=? AND office_id=?', Number(u.empleado_id), officeId);
+    if (!emp) continue;
+    const patch = {};
+    for (const [k, col] of Object.entries(EMP_UPDATE_FIELDS)) {
+      const v = typeof u[k] === 'string' ? u[k].trim().slice(0, 4000) : '';
+      if (v && v !== emp[col]) patch[col] = v;
+    }
+    if (!Object.keys(patch).length) continue;
+    for (const [col, v] of Object.entries(patch)) insert('changes', { office_id: officeId, entity: 'employee', entity_id: emp.id, field: col, old_value: emp[col], new_value: v });
+    update('employees', emp.id, { ...patch, session_id: null });
+    log(officeId, { employee_id: emp.id, goal_id: goalId, kind: 'info', text: `🎓 ELIOT actualiza la ficha de ${emp.name}: ${Object.keys(patch).map(c => Object.keys(EMP_UPDATE_FIELDS).find(k => EMP_UPDATE_FIELDS[k] === c)).join(', ')}` });
+    done.push(emp.name);
+  }
+  return done;
+}
+
 // ---------- 1. El jefe recibe un mensaje ----------
 export async function createGoal(officeId, { text, project_id = null, importance = 'normal', source = 'owner' }) {
   const goalId = insert('goals', { office_id: officeId, project_id, text, importance, source, status: 'planning' });
@@ -207,10 +227,11 @@ B) Si es trabajo, crea tareas. El propietario puede pedir VARIAS cosas en un mis
 - "necesita_herramientas": true si debe buscar en internet o leer/crear archivos.
 - "requiere_aprobacion": true si implica publicar, contactar a terceros, gastar dinero o tocar algo en producción.
 - En "respuesta" puedes además decirle al propietario en una frase cómo lo has repartido.
-C) Pregunta ("preguntas", máximo 2) solo si falta algo imprescindible.${asked ? ' Ya preguntaste antes: NO vuelvas a preguntar; avanza con suposiciones razonables y dilas.' : ' Prefiere avanzar con suposiciones razonables (y decirlas).'}
+C) Puedes ESPECIALIZAR o reconfigurar a tu equipo si el propietario lo pide (o si claramente ayuda): usa "actualizar_empleados" con el id y los campos que cambian ("especialidad", "funciones", "instrucciones", "objetivos", "cargo"). Escríbelos completos y concretos para su sector. Se aplican de verdad y quedan registrados.
+D) Pregunta ("preguntas", máximo 2) solo si falta algo imprescindible.${asked ? ' Ya preguntaste antes: NO vuelvas a preguntar; avanza con suposiciones razonables y dilas.' : ' Prefiere avanzar con suposiciones razonables (y decirlas).'}
 
 Responde SOLO con JSON:
-{"respuesta":"","resumen":"","preguntas":[],"tareas":[{"ref":"t1","titulo":"","descripcion":"instrucciones claras y completas","empleado_id":0,"temporal":"","nombre_temporal":"","proyecto":"","nuevo_proyecto":"","depende_de":[],"importancia":"normal","necesita_herramientas":true,"requiere_aprobacion":false,"resultado_esperado":""}]}`;
+{"respuesta":"","resumen":"","preguntas":[],"actualizar_empleados":[{"empleado_id":0,"cargo":"","especialidad":"","funciones":"","instrucciones":"","objetivos":""}],"tareas":[{"ref":"t1","titulo":"","descripcion":"instrucciones claras y completas","empleado_id":0,"temporal":"","nombre_temporal":"","proyecto":"","nuevo_proyecto":"","depende_de":[],"importancia":"normal","necesita_herramientas":true,"requiere_aprobacion":false,"resultado_esperado":""}]}`;
 
   const readable = [...new Set([...all('SELECT folder FROM projects WHERE office_id=? AND folder IS NOT NULL', officeId).map(r => r.folder), ...roots(officeId)])].filter(d => fs.existsSync(d));
   const cwd = project?.folder && fs.existsSync(project.folder) ? project.folder : (readable[0] || workspaceFor(officeId, null));
@@ -231,6 +252,8 @@ Responde SOLO con JSON:
     return;
   }
   const tasks = (plan.tareas || []).filter(t => t && (t.titulo || t.descripcion)).slice(0, maxTasks);
+  const updated = applyEmployeeUpdates(officeId, goalId, plan.actualizar_empleados, staff);
+  if (updated.length) plan.respuesta = `${plan.respuesta || ''}\n\n✅ He actualizado la ficha de: ${updated.join(', ')}.`.trim();
   if (plan.respuesta && !tasks.length) {
     update('goals', goalId, { status: 'done', plan: JSON.stringify(plan), report: plan.respuesta, finished_at: now() });
     insert('messages', { office_id: officeId, employee_id: dir.id, goal_id: goalId, role: 'employee', text: plan.respuesta });

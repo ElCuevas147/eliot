@@ -22,6 +22,16 @@ Funciona en **Mac y Windows**. Cada ordenador tiene su propia oficina, sus cuent
 
 ---
 
+**La oficina en 3D:** puedes girarla (arrastrar), moverla (clic derecho o dos dedos) y acercarla (rueda). Cada movimiento tiene un significado:
+- Quien trabaja está sentado en su mesa con la pantalla encendida.
+- Quien colabora va a la mesa del compañero.
+- ELIOT se acerca a revisar el trabajo de cada uno.
+- Quien te necesita se pone de pie con una baliza roja.
+- Quien está libre va a por café, se sienta en el sofá, charla junto a la fuente o juega al ping-pong.
+- Los ayudantes temporales salen del ascensor y se van al terminar.
+
+El botón **2D** cambia a la vista pixel-art. El selector de arriba a la izquierda cambia de oficina.
+
 ## 1. Instalar (una sola vez)
 
 1. Instala **Node.js** (versión LTS, gratis): https://nodejs.org

@@ -158,3 +158,26 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   .chips { display: none; }
   #top .btn.gold { padding: 7px 8px; }
 }
+
+/* oficina 3D */
+.o3-labels { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.o3-label { position: absolute; left: 0; top: 0; display: flex; flex-direction: column; align-items: center; gap: 4px; transform-origin: 50% 100%; will-change: transform; }
+.o3-name { pointer-events: auto; cursor: pointer; background: rgba(10,12,18,.86); color: #f3f4f6; font: 600 12px var(--sans); padding: 2px 9px 2px 7px; border-radius: 999px; display: flex; align-items: center; gap: 5px; white-space: nowrap; border: 1px solid rgba(255,255,255,.08); }
+.o3-name i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.o3-name span { color: #fbbf24; font-weight: 500; font-size: 10px; }
+.o3-name.sel { border-color: var(--gold); box-shadow: 0 0 0 2px rgba(232,197,71,.35); }
+.o3-name.flash { box-shadow: 0 0 14px 3px rgba(232,197,71,.7); }
+.o3-bubble { background: #fff; color: #111827; font: 12px var(--sans); padding: 4px 10px; border-radius: 12px; white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; box-shadow: 0 4px 14px rgba(0,0,0,.25); border: 2px solid #e5e7eb; position: relative; }
+.o3-bubble::after { content: ""; position: absolute; left: 50%; bottom: -7px; transform: translateX(-50%); border: 6px solid transparent; border-top-color: #fff; border-bottom: 0; }
+.o3-bubble.s-needs_approval { border-color: var(--red); animation: pulse 1s infinite; }
+.o3-bubble.s-reviewing { border-color: #fbbf24; } .o3-bubble.s-collaborating { border-color: var(--violet); } .o3-bubble.s-error { border-color: var(--orange); }
+@keyframes pulse { 50% { box-shadow: 0 0 0 6px rgba(239,68,68,.25); } }
+.zoom .view-toggle { width: auto; padding: 0 10px; font-size: 12px; font-weight: 600; }
+
+.office-select { font-weight: 600; color: var(--gold); border-color: #4a3d12; background: #1a160a; max-width: 240px; }
+
+.brand { flex: none; }
+#top { gap: 8px; }
+#top #projectFocus { max-width: 170px; }
+@media (max-width: 1700px) { .engines { display: none; } }
+@media (max-width: 1350px) { .chips .chip:nth-child(2), .chips .chip:nth-child(4) { display: none; } }
