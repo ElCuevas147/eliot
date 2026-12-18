@@ -47,7 +47,7 @@ function goOffice(id, abrir) {
 }
 let S = null;            // estado actual
 let tab = 'director';
-let drawerEmp = null, drawerTab = 'chat', drawerData = null;
+let drawerEmp = null, drawerTab = 'chat', drawerData = null, drawerProject = 0;
 let office;
 
 // ---------- API ----------
@@ -107,6 +107,7 @@ async function boot() {
   if (!office) office = new Office($('#office'), handlers);
   $('#viewToggle').textContent = view === '3d' ? '2D' : '3D';
   applyTheme();
+  try { if (localStorage.getItem('eliot.wide')) document.body.classList.add('wide-chat'); } catch {}
   const b = await api('bootstrap');
   if (!b.offices.length) return wizard(b);
   if (!b.offices.find(o => o.id === officeId)) officeId = b.offices[0].id;
@@ -118,6 +119,7 @@ async function boot() {
     if (os.value === 'new') { os.value = String(officeId); W = { allowClose: true, started: false }; return wizard(await api('bootstrap')); }
     goOffice(Number(os.value));
   };
+  threadId = loadThreadId();
   await refresh();
   connect();
   loadNotifs();
@@ -202,7 +204,7 @@ function switchTab(t) {
 }
 function renderPanel(full) {
   const P = $('#panel');
-  if (full || !P.dataset.tab || P.dataset.tab !== tab) { P.dataset.tab = tab; P.classList.toggle('chat-mode', tab === 'director'); P.innerHTML = (SKELETON[tab] || (() => ''))(); }
+  if (full || !P.dataset.tab || P.dataset.tab !== tab) { P.dataset.tab = tab; P.classList.toggle('chat-mode', tab === 'director'); P.innerHTML = (SKELETON[tab] || (() => ''))(); if (tab === 'director') bindComposer(); }
   LIVE[tab]?.();
 }
 
@@ -212,12 +214,16 @@ const empName = id => S?.employees.find(e => e.id === id)?.name || '—';
 
 const SKELETON = {
   director: () => `
+    <div class="th-head" id="thHead"></div>
+    <div class="th-list hidden" id="thList"><input type="text" id="thSearch" placeholder="Buscar conversación o proyecto"><div class="th-items"></div></div>
     ${S.projects.length ? '' : '<div class="notice">ELIOT todavía no ve tus carpetas. <button class="btn sm primary" data-action="import-folders">Importar mis carpetas</button></div>'}
     <div class="feed" id="goalList"></div>
-    <div class="composer">
-      <textarea id="goalText" placeholder="Escribe a ELIOT. Puedes pedirle varias cosas a la vez."></textarea>
+    <div class="composer" id="composer">
+      <div class="att-list hidden" id="attachList"></div>
+      <textarea id="goalText" placeholder="Escribe a ELIOT… (Enter envía · Mayús+Enter salto de línea)"></textarea>
       <div class="row">
-        <select id="goalProject" class="grow" title="Proyecto">${projectOptions('', 'Toda la oficina')}</select>
+        <select id="goalProject" class="grow" title="Proyecto de la nueva conversación"><option value="">Proyecto: ninguno</option>${(S.projects || []).map(p => `<option value="${p.id}">Proyecto: ${esc(p.name)}</option>`).join('')}</select>
+        <label class="icon-btn" title="Adjuntar archivos" aria-label="Adjuntar archivos">📎<input type="file" id="attachInput" multiple hidden></label>
         <select id="goalImportance" title="ELIOT decide qué modelo usar en cada tarea. Máxima calidad fuerza el mejor modelo y gasta mucho más."><option value="normal">Calidad: decide ELIOT</option><option value="critical">Máxima calidad</option></select>
         <button class="btn primary" data-action="send-goal">Enviar</button>
       </div>
@@ -246,37 +252,8 @@ const SKELETON = {
 
 const LIVE = {
   director() {
-    const L = $('#goalList'); if (!L) return;
-    if (!S.goals.length) {
-      L.innerHTML = `<div class="hello"><b>Hola, soy ELIOT</b>Cuéntame qué necesitas. Si es una pregunta te contesto yo; si es trabajo, lo reparto entre los departamentos y te aviso cuando esté.
-        <div class="pill-row">${['¿Qué proyectos tenemos?', 'Investiga a mi competencia', 'Prepara un email de venta'].map(x => `<button data-action="suggest" data-text="${esc(x)}">${esc(x)}</button>`).join('')}</div></div>`;
-      return;
-    }
-    const nearBottom = L.scrollHeight - L.scrollTop - L.clientHeight < 80;
-    const prev = L.dataset.sig, sig = S.goals.map(g => g.id + g.status + (g.last_reply || '').length + ':' + (g.files || []).length + ':' + (g.spend?.n || 0)).join('|');
-    if (prev === sig) return;
-    L.dataset.sig = sig;
-    L.innerHTML = [...S.goals].reverse().map(g => {
-      const ts = S.tasks.filter(t => t.goal_id === g.id && !t.parent_id);
-      const done = ts.filter(t => ['done', 'failed', 'cancelled'].includes(t.status)).length;
-      const proj = S.projects.find(p => p.id === g.project_id);
-      const reply = g.last_reply ? md(g.last_reply.length > 1200 ? g.last_reply.slice(0, 1200) + '…' : g.last_reply) : g.status === 'planning' ? '<span class="typing">Pensando…</span>' : '';
-      return `<div class="bubble me"><div class="who">${when(g.created_at)}${proj ? ` · ${esc(proj.name)}` : ''}${g.importance === 'critical' ? ' · importante' : ''}${g.source === 'automation' ? ' · automático' : ''}</div>${esc(g.text)}</div>
-      <div class="bubble eliot ${g.status === 'needs_info' ? 'ask' : ''}">
-        <div class="who">ELIOT <span class="badge s-${g.status}">${GOAL_ST[g.status] || g.status}</span>${ts.length ? `<span>${done} de ${ts.length} tareas</span>` : ''}</div>
-        <div class="md">${reply}</div>
-        ${fileChips(g.files, 'Archivos creados')}
-        ${ts.length && g.status === 'running' ? `<div class="progress"><i style="width:${Math.round(done / ts.length * 100)}%"></i></div>` : ''}
-        ${g.status === 'needs_info' ? `<div class="row" style="margin-top:8px"><input type="text" class="grow" id="ans${g.id}" placeholder="Responde a ELIOT"><button class="btn primary sm" data-action="answer-goal" data-id="${g.id}">Responder</button></div>` : ''}
-        <div class="acts">
-          ${ts.length ? `<button class="btn sm" data-action="view-goal" data-id="${g.id}">${g.report && ['done', 'failed'].includes(g.status) ? 'Ver informe' : 'Ver detalle'}</button>` : ''}
-          ${g.needs_report || g.pdf ? `<a class="btn sm" href="/informe/${g.id}.pdf" target="_blank" rel="noopener">Informe PDF</a>` : ['done', 'failed'].includes(g.status) && ts.length ? `<a class="btn sm ghost" href="/informe/${g.id}.pdf" target="_blank" rel="noopener" title="ELIOT no lo creyó necesario. Crearlo usa un poco de tu plan.">Crear informe</a>` : ''}
-          ${g.spend?.n ? `<span class="spend" title="Modelos: ${esc((g.spend.models || '').replace(/,/g, ', '))}">${modelBadge(g.spend.models)} · ${money(g.spend.c)}</span>` : ''}
-          ${['planning', 'running', 'needs_info'].includes(g.status) ? `<button class="btn sm ghost" data-action="cancel-goal" data-id="${g.id}">Cancelar</button>` : ''}
-        </div>
-      </div>`;
-    }).join('');
-    if (nearBottom || !prev) L.scrollTop = L.scrollHeight;
+    if (!$('#thHead')) return;
+    refreshThread();
   },
   team() {
     const O = $('#orgChart'); if (!O) return;
@@ -488,6 +465,7 @@ function nowCard(e) {
 }
 function fmtDur(sec = 0) { sec = Math.round(sec); return sec < 60 ? `${sec} s` : sec < 3600 ? `${Math.round(sec / 60)} min` : `${Math.floor(sec / 3600)} h ${Math.round(sec % 3600 / 60)} min`; }
 setInterval(() => { const el = document.getElementById('dTimer'); if (el && S) el.textContent = elapsed(S, Number(el.dataset.emp)) || el.textContent; }, 1000);
+document.addEventListener('change', ev => { if (ev.target.id === 'chatProject') { drawerProject = Number(ev.target.value) || 0; loadDrawer(true); } });
 function closeDrawer() { drawerEmp = null; office.selected = null; $('#drawer').classList.add('hidden'); }
 function renderDrawerHeader() {
   const e = S.employees.find(x => x.id === drawerEmp); if (!e) return closeDrawer();
@@ -507,15 +485,15 @@ function renderDrawerHeader() {
 }
 async function loadDrawer(full) {
   if (!drawerEmp) return;
-  drawerData = await api(`employees/${drawerEmp}`);
+  drawerData = await api(`employees/${drawerEmp}?project=${drawerProject || 0}`);
   renderDrawerHeader();
   const B = $('#dBody'); if (!B) return;
   const d = drawerData;
   if (drawerTab === 'chat') {
     if (full || !$('#chatLog')) {
       B.innerHTML = `<div class="chat" id="chatLog"></div>
-        <div class="card compose" style="margin-top:12px"><textarea id="chatText" placeholder="Escribe a ${esc(d.name)}… (Ctrl/⌘+Enter para enviar)"></textarea>
-        <div class="row" style="margin-top:6px"><select id="chatProject" class="grow">${projectOptions('', 'Sin proyecto (carpeta general)')}</select><button class="btn sm ghost" data-action="reset-chat">Nueva conversación</button><button class="btn gold" data-action="send-chat">Enviar</button></div>
+        <div class="card compose" style="margin-top:12px"><textarea id="chatText" placeholder="Escribe a ${esc(d.name)}… (Enter envía)"></textarea>
+        <div class="row" style="margin-top:6px"><select id="chatProject" class="grow" title="Cada proyecto tiene su propia conversación con ${esc(d.name)}">${projectOptions(drawerProject || '', 'Chat general (sin proyecto)')}</select><button class="btn sm ghost" data-action="reset-chat">Borrar esta conversación</button><button class="btn gold" data-action="send-chat">Enviar</button></div>
         <div class="small faint" style="margin-top:6px">Hablar directamente usa la IA que le toque según su nivel (${TIER[d.tier] || d.tier}). Para trabajos de varios pasos, mejor encárgaselo a ELIOT o dale una tarea.</div></div>`;
     }
     const busy = ['thinking', 'working'].includes(S.employees.find(e => e.id === d.id)?.status) && d.messages.at(-1)?.role === 'owner';
@@ -604,7 +582,7 @@ function projectForm(p = {}) {
     <div class="field"><label>Nombre</label><input type="text" id="p_name" value="${esc(p.name || '')}"></div>
     <div class="field"><label>Descripción</label><textarea id="p_desc" rows="2">${esc(p.description || '')}</textarea></div>
     <div class="field"><label>Objetivos</label><textarea id="p_obj" rows="2">${esc(p.objectives || '')}</textarea></div>
-    <div class="field"><label>Instrucciones del proyecto (para todos los empleados)</label><textarea id="p_inst" rows="3">${esc(p.instructions || '')}</textarea></div>
+    <div class="field"><label>Memoria del proyecto: lo que todos deben saber (ELIOT la va completando)</label><textarea id="p_inst" rows="3">${esc(p.instructions || '')}</textarea></div>
     <div class="field"><label>Carpeta en este ordenador</label><div class="row"><input type="text" id="p_folder" class="grow" value="${esc(p.folder || '')}" placeholder="Vacío = carpeta automática"><button class="btn sm" data-action="pick-folder" data-target="p_folder">Elegir…</button></div>
       <small>Si eliges la carpeta de un proyecto que ya tienes (una web, una app…), los empleados trabajarán sobre ella.</small></div>
     <div id="folderPicker"></div>
@@ -724,6 +702,128 @@ function fileChips(files = [], title = 'Archivos') {
       <button class="btn sm ghost" data-action="reveal-file" data-path="${esc(f)}" title="Abrir la carpeta que lo contiene">Carpeta</button></div>`; }).join('')}</div>`;
 }
 
+// ---------- conversaciones con ELIOT ----------
+let threadId = null, TH = null, THREADS = [], threadFilter = '', attachments = [];
+const thKey = () => 'eliot.thread.' + officeId;
+function loadThreadId() { try { return Number(localStorage.getItem(thKey()) || 0) || null; } catch { return null; } }
+function saveThreadId(id) { threadId = id; try { id ? localStorage.setItem(thKey(), id) : localStorage.removeItem(thKey()); } catch {} }
+async function loadThreads() { try { THREADS = await api('threads'); } catch { THREADS = []; } return THREADS; }
+async function openThread(id, { scrollTo } = {}) {
+  saveThreadId(id); TH = null; attachments = [];
+  if (tab !== 'director') switchTab('director'); else renderPanel(true);
+  await refreshThread(true, scrollTo);
+}
+let thBusy = false, thAgain = false;
+async function refreshThread(scroll = false, scrollTo = null) {
+  if (tab !== 'director') return;
+  if (thBusy) { thAgain = true; return; }
+  thBusy = true;
+  try {
+    await loadThreads();
+    if (threadId && !THREADS.find(t => t.id === threadId)) saveThreadId(null);
+    TH = threadId ? await api(`threads/${threadId}`) : null;
+    drawThreadHeader(); drawThreadList(); drawFeed(scroll, scrollTo);
+  } catch (e) { console.error(e); }
+  thBusy = false;
+  if (thAgain) { thAgain = false; refreshThread(); }
+}
+function drawThreadHeader() {
+  const H = $('#thHead'); if (!H) return;
+  const proj = TH?.project?.name || (TH ? 'Sin proyecto' : null);
+  H.innerHTML = `<button class="th-pick" data-action="toggle-threads" title="Ver conversaciones">
+      <span class="th-title">${TH ? esc(TH.title || 'Conversación') : 'Nueva conversación'}</span>
+      <span class="th-proj">${TH ? esc(proj) : 'Elige el proyecto abajo'} ▾</span></button>
+    <button class="icon-btn" data-action="new-thread" title="Nueva conversación" aria-label="Nueva conversación">＋</button>
+    <button class="icon-btn" data-action="toggle-wide" title="Ampliar el chat" aria-label="Ampliar el chat">${document.body.classList.contains('wide-chat') ? '⇥' : '⇤'}</button>`;
+  const C = $('#goalProject');
+  if (C) C.classList.toggle('hidden', !!TH);
+}
+function drawThreadList() {
+  const L = $('#thList'); if (!L || L.classList.contains('hidden')) return;
+  const q = threadFilter.toLowerCase();
+  const visible = THREADS.filter(t => !t.archived && (!q || (t.title || '').toLowerCase().includes(q) || (t.project || '').toLowerCase().includes(q) || (t.last || '').toLowerCase().includes(q)));
+  const groups = {};
+  for (const t of visible) (groups[t.project || 'Sin proyecto'] ||= []).push(t);
+  L.querySelector('.th-items').innerHTML = Object.entries(groups).map(([g, list]) => `<div class="th-group">${esc(g)}</div>${list.map(t => `
+    <div class="th-item ${t.id === threadId ? 'on' : ''}" data-action="open-thread" data-id="${t.id}">
+      <div class="row between"><b>${t.pinned ? '📌 ' : ''}${esc(t.title || 'Conversación')}</b>${t.active ? '<span class="badge s-running">en marcha</span>' : `<span class="faint small">${when(t.updated_at)}</span>`}</div>
+      <div class="small muted th-last">${esc(t.last || 'Sin mensajes')}</div>
+      <div class="th-tools"><a href="#" data-action="rename-thread" data-id="${t.id}">Renombrar</a><a href="#" data-action="pin-thread" data-id="${t.id}">${t.pinned ? 'Desfijar' : 'Fijar'}</a><a href="#" data-action="archive-thread" data-id="${t.id}">Archivar</a></div>
+    </div>`).join('')}`).join('') || '<div class="empty">No hay conversaciones todavía.</div>';
+}
+function drawFeed(scroll = false, scrollTo = null) {
+  const F = $('#goalList'); if (!F) return;
+  if (!TH || !TH.goals.length) {
+    F.innerHTML = `<div class="hello"><b>${TH ? esc(TH.title || 'Conversación nueva') : 'Hola, soy ELIOT'}</b>${TH?.project ? `Hablamos del proyecto <b style="display:inline;font:inherit">${esc(TH.project.name)}</b>. ` : ''}Pídeme lo que necesites. Si es una pregunta te contesto yo; si es trabajo, lo reparto y te aviso cuando esté. Puedes pedir varias cosas a la vez y arrastrar archivos aquí.
+      <div class="pill-row">${['¿Qué hay en este proyecto?', 'Investiga a mi competencia', 'Prepara un email de venta'].map(x => `<button data-action="suggest" data-text="${esc(x)}">${esc(x)}</button>`).join('')}</div></div>`;
+    return;
+  }
+  const near = F.scrollHeight - F.scrollTop - F.clientHeight < 90;
+  const sig = JSON.stringify(TH.goals.map(g => [g.id, g.status, g.messages.length, g.tasks.done, g.files.length, g.spend?.n]));
+  if (F.dataset.sig === sig && !scroll) return;
+  F.dataset.sig = sig;
+  if (TH.memory) F.dataset.mem = TH.memory;
+  F.innerHTML = (TH.memory ? `<details class="memory"><summary>Lo que ELIOT recuerda de esta conversación</summary><div class="small" style="white-space:pre-wrap">${esc(TH.memory)}</div><button class="btn sm ghost" data-action="edit-memory">Editar</button></details>` : '') +
+    TH.goals.map(g => {
+      const out = g.messages.filter(m => m.role !== 'owner');
+      const owners = g.messages.filter(m => m.role === 'owner');
+      const live = ['planning', 'running', 'reporting'].includes(g.status);
+      const parts = [];
+      // el primer mensaje del propietario y, si hubo preguntas, la conversación intercalada
+      for (const m of g.messages) {
+        if (m.role === 'owner') parts.push(`<div class="bubble me" id="${m === owners[0] ? 'goal-' + g.id : ''}"><div class="who">${when(m.created_at)}${g.importance === 'critical' && m === owners[0] ? ' · máxima calidad' : ''}${g.source === 'automation' ? ' · automático' : ''}</div>${esc(m.text)}</div>`);
+        else parts.push(`<div class="bubble eliot"><div class="who">ELIOT · ${hhmm(m.created_at)}</div><div class="md">${md(m.text)}</div></div>`);
+      }
+      const running = g.tasks.running.length ? `<div class="small muted">${g.tasks.running.map(r => `${esc(r.who || '')} trabajando en «${esc(r.title)}»`).join('<br>')}</div>` : '';
+      parts.push(`<div class="goal-foot">
+        <span class="badge s-${g.status}">${GOAL_ST[g.status] || g.status}</span>
+        ${g.tasks.total ? `<span class="small muted">${g.tasks.done} de ${g.tasks.total} tareas</span>` : ''}
+        ${live && !out.length ? '<span class="typing">ELIOT está pensando…</span>' : ''}
+        ${g.spend?.n ? `<span class="spend" title="Modelos: ${esc((g.spend.models || '').replace(/,/g, ', '))}">${modelBadge(g.spend.models)} · ${money(g.spend.c)}</span>` : ''}
+      </div>
+      ${g.tasks.total && g.status === 'running' ? `<div class="progress"><i style="width:${Math.round(g.tasks.done / g.tasks.total * 100)}%"></i></div>${running}` : ''}
+      ${g.status === 'needs_info' ? `<div class="row" style="margin-top:6px"><input type="text" class="grow" id="ans${g.id}" placeholder="Responde a ELIOT"><button class="btn primary sm" data-action="answer-goal" data-id="${g.id}">Responder</button></div>` : ''}
+      ${fileChips(g.files, 'Archivos creados')}
+      <div class="acts">
+        ${g.tasks.total ? `<button class="btn sm" data-action="view-goal" data-id="${g.id}">Ver detalle</button>` : ''}
+        ${g.needs_report || g.pdf ? `<a class="btn sm" href="/informe/${g.id}.pdf" target="_blank" rel="noopener">Informe PDF</a>` : ['done', 'failed'].includes(g.status) && g.tasks.total ? `<a class="btn sm ghost" href="/informe/${g.id}.pdf" target="_blank" rel="noopener" title="ELIOT no lo creyó necesario. Crearlo usa un poco de tu plan.">Crear informe</a>` : ''}
+        ${live || g.status === 'needs_info' ? `<button class="btn sm ghost" data-action="cancel-goal" data-id="${g.id}">Cancelar</button>` : ''}
+      </div>`);
+      return `<div class="goal ${live ? 'live' : ''}">${parts.join('')}</div>`;
+    }).join('');
+  if (scrollTo && document.getElementById('goal-' + scrollTo)) document.getElementById('goal-' + scrollTo).scrollIntoView({ block: 'start' });
+  else if (near || scroll) F.scrollTop = F.scrollHeight;
+}
+function bindComposer() {
+  const C = $('#composer'), inp = $('#attachInput');
+  if (inp) inp.onchange = e => { uploadFiles([...e.target.files]); e.target.value = ''; };
+  if (C) {
+    C.addEventListener('dragover', e => { e.preventDefault(); C.classList.add('drop'); });
+    C.addEventListener('dragleave', () => C.classList.remove('drop'));
+    C.addEventListener('drop', e => { e.preventDefault(); C.classList.remove('drop'); uploadFiles([...e.dataTransfer.files]); });
+  }
+  const sr = $('#thSearch'); if (sr) sr.oninput = () => { threadFilter = sr.value; drawThreadList(); };
+}
+function drawAttachments() {
+  const A = $('#attachList'); if (!A) return;
+  A.innerHTML = attachments.map((a, i) => `<span class="att">${FICON(a.name)} ${esc(a.name)}<button data-action="unattach" data-i="${i}" aria-label="Quitar">×</button></span>`).join('');
+  A.classList.toggle('hidden', !attachments.length);
+}
+async function uploadFiles(files) {
+  if (!threadId) {
+    // primera vez: crear la conversación para saber en qué carpeta guardar
+    const r = await post('threads', { project_id: Number(val('goalProject')) || null });
+    saveThreadId(r.id); await refreshThread();
+  }
+  for (const f of files) {
+    try {
+      const r = await fetch(`/api/upload?office=${officeId}&thread=${threadId}`, { method: 'POST', headers: { 'x-filename': encodeURIComponent(f.name) }, body: f }).then(r => r.json());
+      if (r.error) throw new Error(r.error);
+      attachments.push(r); drawAttachments();
+    } catch (e) { toast('No se pudo adjuntar ' + esc(f.name) + ': ' + esc(e.message), true); }
+  }
+}
+
 // ---------- bandeja de avisos (todas las oficinas, guardada) ----------
 const NICON = { done: '✅', chat: '💬', reply: '👔', report: '📋', plan: '🗂️', approval: '🔴', question: '❓', error: '⚠️', blueprint: '🏢', info: '🔔' };
 let NOTIFS = { list: [], unread: [] }, notifFilter = 'all';
@@ -757,7 +857,7 @@ function openNotif(n) {
 }
 function openTarget(t) {
   const [k, id] = t.split(':');
-  if (k === 'goal') { switchTab('director'); viewGoal(id); }
+  if (k === 'goal') { const g = S.goals.find(x => x.id === Number(id)); if (g?.thread_id) openThread(g.thread_id, { scrollTo: Number(id) }); else { switchTab('director'); viewGoal(id); } }
   else if (k === 'task') { switchTab('control'); viewTask(id); }
   else if (k === 'emp') openDrawer(Number(id), 'chat');
   else switchTab('control');
@@ -824,12 +924,24 @@ const ACTIONS = {
   'tab': el => switchTab(el.dataset.tab),
   'new-goal': () => { switchTab('director'); setTimeout(() => $('#goalText')?.focus(), 50); },
   'send-goal': async () => {
-    const text = val('goalText'); if (!text) return toast('Escribe qué quieres conseguir', true);
-    await post('goals', { text, project_id: Number(val('goalProject')) || null, importance: val('goalImportance') });
-    $('#goalText').value = ''; const L = $('#goalList'); if (L) L.dataset.sig = ''; await refresh(); if (L) L.scrollTop = L.scrollHeight;
+    let text = val('goalText'); if (!text && !attachments.length) return toast('Escribe qué necesitas', true);
+    if (attachments.length) text = `${text || 'Mira estos archivos'}\n\nArchivos adjuntos:\n${attachments.map(a => '- ' + a.path).join('\n')}`;
+    $('#goalText').value = '';
+    const r = await post('goals', { text, thread_id: threadId, project_id: Number(val('goalProject')) || null, importance: val('goalImportance') });
+    attachments = []; drawAttachments(); $('#goalImportance').value = 'normal';
+    saveThreadId(r.thread_id); await refreshThread(true);
   },
-  'answer-goal': async el => { const t = val('ans' + el.dataset.id); if (!t) return; await post(`goals/${el.dataset.id}/answer`, { text: t }); refresh(); },
-  'cancel-goal': async el => { if (confirm('¿Cancelar este encargo y detener sus tareas?')) { await post(`goals/${el.dataset.id}/cancel`); refresh(); } },
+  'toggle-threads': () => { const L = $('#thList'); L.classList.toggle('hidden'); if (!L.classList.contains('hidden')) { drawThreadList(); $('#thSearch').focus(); } },
+  'open-thread': el => { $('#thList')?.classList.add('hidden'); openThread(Number(el.dataset.id)); },
+  'new-thread': () => { saveThreadId(null); TH = null; attachments = []; $('#thList')?.classList.add('hidden'); renderPanel(true); bindComposer(); refreshThread(); setTimeout(() => $('#goalText')?.focus(), 50); },
+  'toggle-wide': () => { document.body.classList.toggle('wide-chat'); try { localStorage.setItem('eliot.wide', document.body.classList.contains('wide-chat') ? '1' : ''); } catch {} drawThreadHeader(); office?._resize?.(); window.dispatchEvent(new Event('resize')); },
+  'rename-thread': async el => { const t = THREADS.find(x => x.id === Number(el.dataset.id)); const n = prompt('Nombre de la conversación', t?.title || ''); if (n) { await patch(`threads/${el.dataset.id}`, { title: n }); refreshThread(); } },
+  'pin-thread': async el => { const t = THREADS.find(x => x.id === Number(el.dataset.id)); await patch(`threads/${el.dataset.id}`, { pinned: t?.pinned ? 0 : 1 }); refreshThread(); },
+  'archive-thread': async el => { if (!confirm('¿Archivar esta conversación? No se borra nada.')) return; await patch(`threads/${el.dataset.id}`, { archived: 1 }); if (Number(el.dataset.id) === threadId) saveThreadId(null); refreshThread(); },
+  'unattach': el => { attachments.splice(Number(el.dataset.i), 1); drawAttachments(); },
+  'edit-memory': async () => { const n = prompt('Lo que ELIOT recuerda de esta conversación (una cosa por línea):', TH?.memory || ''); if (n !== null) { await patch(`threads/${threadId}`, { memory: n }); refreshThread(true); } },
+  'answer-goal': async el => { const t = val('ans' + el.dataset.id); if (!t) return; await post(`goals/${el.dataset.id}/answer`, { text: t }); refreshThread(true); },
+  'cancel-goal': async el => { if (confirm('¿Cancelar este encargo y detener sus tareas?')) { await post(`goals/${el.dataset.id}/cancel`); refreshThread(); } },
   'view-goal': el => viewGoal(el.dataset.id),
   'view-task': el => viewTask(el.dataset.id),
   'cancel-task': async el => { await post(`tasks/${el.dataset.id}/cancel`); refresh(); },
@@ -848,7 +960,7 @@ const ACTIONS = {
     try { await post(`employees/${drawerEmp}/chat`, { text, project_id: Number(val('chatProject')) || null }); } catch (e) { toast(e.message, true); }
     setTimeout(() => loadDrawer(false), 300);
   },
-  'reset-chat': async () => { if (confirm('¿Empezar una conversación nueva? Se borra el historial de chat.')) { await post(`employees/${drawerEmp}/reset-chat`); loadDrawer(true); } },
+  'reset-chat': async () => { if (confirm('¿Borrar esta conversación con este empleado (solo la de este proyecto)?')) { await post(`employees/${drawerEmp}/reset-chat`, { project_id: drawerProject || 0 }); loadDrawer(true); } },
   'emp-task': () => taskForm(drawerEmp),
   'emp-pause': async () => { const e = S.employees.find(x => x.id === drawerEmp); await post(`employees/${drawerEmp}/pause`, { paused: !e.paused }); refresh(); },
   'emp-stop': async () => { await post(`employees/${drawerEmp}/stop`); toast('Detenido'); refresh(); },
@@ -957,6 +1069,7 @@ document.addEventListener('keydown', ev => {
     if (ev.target.id === 'goalText') ACTIONS['send-goal']();
     if (ev.target.id === 'chatText') ACTIONS['send-chat']();
   }
+  if (ev.key === 'Enter' && !ev.shiftKey && !ev.metaKey && !ev.ctrlKey && ['goalText', 'chatText'].includes(ev.target.id) && !ev.isComposing) { ev.preventDefault(); ACTIONS[ev.target.id === 'goalText' ? 'send-goal' : 'send-chat'](); return; }
   if (ev.key === 'Enter' && ev.target.id?.startsWith('ans')) ACTIONS['answer-goal']({ dataset: { id: ev.target.id.slice(3) } });
   if (ev.key === 'Escape') { if (!$('#modal').classList.contains('hidden')) closeModal(); else closeDrawer(); }
 });

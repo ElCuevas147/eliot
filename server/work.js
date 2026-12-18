@@ -228,8 +228,16 @@ function orgChart(staff) {
 }
 
 // ---------- 1. El jefe recibe un mensaje ----------
-export async function createGoal(officeId, { text, project_id = null, importance = 'normal', source = 'owner' }) {
-  const goalId = insert('goals', { office_id: officeId, project_id, text, importance, source, status: 'planning' });
+export function newThread(officeId, { project_id = null, title = null } = {}) {
+  return insert('threads', { office_id: officeId, project_id, title });
+}
+export async function createGoal(officeId, { text, project_id = null, importance = 'normal', source = 'owner', thread_id = null }) {
+  let th = thread_id ? get('SELECT * FROM threads WHERE id=? AND office_id=?', thread_id, officeId) : null;
+  if (!th) th = get('SELECT * FROM threads WHERE id=?', newThread(officeId, { project_id }));
+  project_id = th.project_id ?? project_id;
+  if (!th.title) update('threads', th.id, { title: text.replace(/\s+/g, ' ').slice(0, 60) + (text.length > 60 ? '…' : '') });
+  update('threads', th.id, { updated_at: now(), archived: 0 });
+  const goalId = insert('goals', { office_id: officeId, project_id, text, importance, source, status: 'planning', thread_id: th.id });
   insert('messages', { office_id: officeId, employee_id: director(officeId)?.id, goal_id: goalId, role: 'owner', text });
   log(officeId, { goal_id: goalId, kind: 'goal', text: `Le dices a ELIOT: ${text.slice(0, 200)}` });
   planGoal(officeId, goalId).catch(e => log(officeId, { goal_id: goalId, kind: 'error', text: 'Error planificando: ' + e.message }));
@@ -245,14 +253,21 @@ export async function planGoal(officeId, goalId) {
   const maxTasks = getSetting(officeId, 'max_tasks_per_goal', 8);
   const maxTemps = getSetting(officeId, 'max_temps', 3);
   const history = all('SELECT role, text FROM messages WHERE goal_id=? ORDER BY id', goalId).map(m => `${m.role === 'owner' ? 'Propietario' : 'ELIOT'}: ${m.text}`).join('\n');
-  const recent = all("SELECT text, report FROM goals WHERE office_id=? AND id<? AND status IN ('done','failed') ORDER BY id DESC LIMIT 3", officeId, goalId);
+  const thread = goal.thread_id ? get('SELECT * FROM threads WHERE id=?', goal.thread_id) : null;
+  const prevGoals = goal.thread_id ? all('SELECT * FROM goals WHERE thread_id=? AND id<? ORDER BY id DESC LIMIT 6', goal.thread_id, goalId).reverse() : [];
+  const prevFiles = g => [...new Set([...parseJSON(g.files, []), ...all('SELECT outputs FROM tasks WHERE goal_id=?', g.id).flatMap(t => parseJSON(t.outputs, []))])];
+  const threadCtx = prevGoals.map(g => {
+    const last = get("SELECT text FROM messages WHERE goal_id=? AND role='employee' ORDER BY id DESC LIMIT 1", g.id)?.text || g.report || '';
+    const f = prevFiles(g);
+    return `Propietario: ${g.text.slice(0, 500)}\nELIOT (${g.status}): ${last.slice(0, 900)}${f.length ? `\nArchivos: ${f.join(', ')}` : ''}`;
+  }).join('\n---\n');
 
   const asked = all("SELECT COUNT(*) n FROM approvals WHERE goal_id=? AND kind='question'", goalId)[0].n;
   setEmp(dir.id, 'thinking', 'Pensando: ' + goal.text.slice(0, 60));
   const prompt = `Eres ELIOT, el jefe de esta oficina. El propietario solo habla contigo y tú diriges todo. Te ha escrito:
 
 """${goal.text}"""
-${history.split('\n').length > 1 ? `\nConversación previa sobre esto:\n${history}\n` : ''}${recent.length ? `\nÚltimas cosas que te pidió (por contexto):\n${recent.map(r => `- ${r.text.slice(0, 150)}`).join('\n')}\n` : ''}
+${thread?.memory ? `\nLo que debes recordar de esta conversación:\n${thread.memory}\n` : ''}${threadCtx ? `\nEsta es la conversación que lleváis (solo esta; las demás conversaciones no tienen nada que ver). Si el mensaje se refiere a algo de aquí ("eso", "cámbialo", "el anterior"), es esto:\n${threadCtx}\n` : ''}${history.split('\n').length > 1 ? `\nPreguntas y respuestas sobre este mismo mensaje:\n${history}\n` : ''}
 ${officeContext(officeId, project)}
 
 Sé eficiente: céntrate en hacer lo que se pide, sin pasos ni archivos innecesarios.
@@ -275,10 +290,12 @@ B) Si es trabajo, crea tareas. El propietario puede pedir VARIAS cosas en un mis
 C) Puedes ESPECIALIZAR o reconfigurar a tu equipo si el propietario lo pide (o si claramente ayuda): usa "actualizar_empleados" con el id y los campos que cambian ("especialidad", "funciones", "instrucciones", "objetivos", "cargo"). Escríbelos completos y concretos para su sector. Se aplican de verdad y quedan registrados.
 D) Pregunta ("preguntas", máximo 2) solo si falta algo imprescindible.${asked ? ' Ya preguntaste antes: NO vuelvas a preguntar; avanza con suposiciones razonables y dilas.' : ' Prefiere avanzar con suposiciones razonables (y decirlas).'}
 
+- "recordar": datos de ESTA conversación que convenga recordar la próxima vez (decisiones, lo que se está haciendo, rutas). Frases cortas. Vacío si no hay nada nuevo.
+- "recordar_proyecto": datos estables de TODO el proyecto que deben saber todas las conversaciones y todos los empleados (marca, colores, tipografías, público, tono, servicios, precios, URLs). Solo si hay un proyecto. Vacío si no hay nada nuevo.
 - "informe": true SOLO si el resultado es mucha información que conviene explicar en un documento (investigaciones, análisis, comparativas, estrategias, planes). false si es algo concreto: una imagen, un archivo, un texto corto, un cambio en una web, una tarea sencilla. Los informes gastan bastante: no los pidas si no aportan.
 
 Responde SOLO con JSON:
-{"respuesta":"","resumen":"","informe":false,"preguntas":[],"actualizar_empleados":[{"empleado_id":0,"cargo":"","especialidad":"","funciones":"","instrucciones":"","objetivos":""}],"tareas":[{"ref":"t1","titulo":"","descripcion":"instrucciones claras y completas","empleado_id":0,"temporal":"","nombre_temporal":"","proyecto":"","nuevo_proyecto":"","depende_de":[],"importancia":"normal","necesita_herramientas":true,"requiere_aprobacion":false,"resultado_esperado":""}]}`;
+{"respuesta":"","resumen":"","informe":false,"recordar":[],"recordar_proyecto":[],"preguntas":[],"actualizar_empleados":[{"empleado_id":0,"cargo":"","especialidad":"","funciones":"","instrucciones":"","objetivos":""}],"tareas":[{"ref":"t1","titulo":"","descripcion":"instrucciones claras y completas","empleado_id":0,"temporal":"","nombre_temporal":"","proyecto":"","nuevo_proyecto":"","depende_de":[],"importancia":"normal","necesita_herramientas":true,"requiere_aprobacion":false,"resultado_esperado":""}]}`;
 
   const readable = [...new Set([...all('SELECT folder FROM projects WHERE office_id=? AND folder IS NOT NULL', officeId).map(r => r.folder), ...roots(officeId)])].filter(d => fs.existsSync(d));
   const cwd = project?.folder && fs.existsSync(project.folder) ? project.folder : (readable[0] || workspaceFor(officeId, null));
@@ -299,6 +316,18 @@ Responde SOLO con JSON:
     return;
   }
   const tasks = (plan.tareas || []).filter(t => t && (t.titulo || t.descripcion)).slice(0, maxTasks);
+  if (thread && Array.isArray(plan.recordar) && plan.recordar.length) {
+    const mem = [thread.memory || '', ...plan.recordar.map(x => '- ' + String(x).slice(0, 200))].filter(Boolean).join('\n');
+    update('threads', thread.id, { memory: mem.slice(-3000) });
+  }
+  if (project && Array.isArray(plan.recordar_proyecto) && plan.recordar_proyecto.length) {
+    const cur = get('SELECT instructions FROM projects WHERE id=?', project.id)?.instructions || '';
+    const add = plan.recordar_proyecto.map(x => '- ' + String(x).slice(0, 200)).filter(x => !cur.includes(x.slice(2)));
+    if (add.length) {
+      update('projects', project.id, { instructions: [cur, ...add].filter(Boolean).join('\n').slice(-4000) });
+      log(officeId, { goal_id: goalId, kind: 'info', text: `🧠 ELIOT guarda en el proyecto "${project.name}": ${add.join(' ').slice(0, 200)}` });
+    }
+  }
   const updated = applyEmployeeUpdates(officeId, goalId, plan.actualizar_empleados, staff);
   if (updated.length) plan.respuesta = `${plan.respuesta || ''}\n\n✅ He actualizado la ficha de: ${updated.join(', ')}.`.trim();
   if (plan.respuesta && !tasks.length) {
@@ -756,26 +785,28 @@ export async function chat(officeId, employeeId, text, projectId = null) {
   const emp = get('SELECT * FROM employees WHERE id=?', employeeId);
   if (chatControllers.has(employeeId)) throw new Error(`${emp.name} todavía está respondiendo`);
   const project = projectId ? get('SELECT * FROM projects WHERE id=?', projectId) : null;
-  insert('messages', { office_id: officeId, employee_id: employeeId, role: 'owner', text });
+  insert('messages', { office_id: officeId, employee_id: employeeId, role: 'owner', text, project_id: projectId });
+  const pkey = projectId || 0;
+  const sess = get('SELECT session_id FROM chat_sessions WHERE employee_id=? AND project_key=?', employeeId, pkey)?.session_id || null;
   changed();
   const ctrl = new AbortController();
   chatControllers.set(employeeId, ctrl);
   const prevStatus = emp.status;
   setEmp(employeeId, 'thinking', 'Hablando contigo');
-  const history = all('SELECT role, text FROM messages WHERE employee_id=? AND goal_id IS NULL ORDER BY id DESC LIMIT 12', employeeId).reverse();
+  const history = all(`SELECT role, text FROM messages WHERE employee_id=? AND goal_id IS NULL AND ${projectId ? 'project_id=?' : 'project_id IS NULL'} ORDER BY id DESC LIMIT 12`, ...[employeeId, ...(projectId ? [projectId] : [])]).reverse();
   const needsTools = parseJSON(emp.tools, []).length > 0;
   try {
     const res = await callAI(officeId, { emp, tier: emp.tier === 'auto' ? 'normal' : emp.tier, needsTools, purpose: 'chat',
       system: systemFor(officeId, emp, project) + '\n\nAhora estás hablando directamente con el propietario en tu despacho. Sé conversacional y breve.',
-      prompt: emp.session_id ? text : `Conversación reciente:\n${history.slice(0, -1).map(m => `${m.role === 'owner' ? 'Propietario' : emp.name}: ${m.text}`).join('\n')}\n\nPropietario: ${text}`,
-      resume: emp.session_id, cwd: workspaceFor(officeId, project), projectId, signal: ctrl.signal,
+      prompt: sess ? text : `Conversación reciente:\n${history.slice(0, -1).map(m => `${m.role === 'owner' ? 'Propietario' : emp.name}: ${m.text}`).join('\n')}\n\nPropietario: ${text}`,
+      resume: sess, cwd: workspaceFor(officeId, project), projectId, signal: ctrl.signal,
       onEvent: ev => { if (ev.kind === 'tool') setEmp(employeeId, 'working', `${ev.name}${ev.detail ? ': ' + ev.detail : ''}`); } });
-    if (res.session_id && res.engine === 'claude') update('employees', employeeId, { session_id: res.session_id });
+    if (res.session_id && res.engine === 'claude') run('INSERT INTO chat_sessions (employee_id, project_key, session_id) VALUES (?,?,?) ON CONFLICT(employee_id, project_key) DO UPDATE SET session_id=excluded.session_id', employeeId, pkey, res.session_id);
     const reply = res.ok ? res.text : `⚠️ No he podido responder: ${res.error}`;
-    insert('messages', { office_id: officeId, employee_id: employeeId, role: 'employee', text: reply, files: res.files || [] });
+    insert('messages', { office_id: officeId, employee_id: employeeId, role: 'employee', text: reply, files: res.files || [], project_id: projectId });
     if (res.ok) detectBlueprint(officeId, reply, { employeeId });
     notify(officeId, { kind: res.ok ? 'chat' : 'error', title: res.ok ? `${emp.name} te ha respondido` : `${emp.name} no pudo responderte`, text: reply, employee_id: employeeId });
-    if (!res.ok && emp.session_id) update('employees', employeeId, { session_id: null });
+    if (!res.ok && sess) run('DELETE FROM chat_sessions WHERE employee_id=? AND project_key=?', employeeId, pkey);
     return { reply, engine: res.engine, model: res.model };
   } finally {
     chatControllers.delete(employeeId);
@@ -889,7 +920,11 @@ function automationTick() {
     if (getSetting(a.office_id, 'emergency_stop', false)) continue;
     const emp = a.employee_id ? get('SELECT * FROM employees WHERE id=?', a.employee_id) : null;
     log(a.office_id, { kind: 'automation', text: `⏰ Automatización: ${a.name}` });
-    if (!emp || emp.is_director) createGoal(a.office_id, { text: a.prompt, project_id: a.project_id, source: 'automation' });
+    if (!emp || emp.is_director) {
+      const title = '⏰ ' + a.name;
+      const th = get('SELECT id FROM threads WHERE office_id=? AND title=?', a.office_id, title)?.id || newThread(a.office_id, { project_id: a.project_id, title });
+      createGoal(a.office_id, { text: a.prompt, project_id: a.project_id, source: 'automation', thread_id: th });
+    }
     else {
       insert('tasks', { office_id: a.office_id, project_id: a.project_id, title: a.name, description: a.prompt, employee_id: emp.id, importance: 'low', needs_tools: true, status: 'pending' });
       tick();

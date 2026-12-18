@@ -56,7 +56,7 @@ function snapshot(officeId) {
       .map(e => ({ ...e, tools: parseJSON(e.tools, []), approval_tools: parseJSON(e.approval_tools, []) })),
     projects: all('SELECT * FROM projects WHERE office_id=? ORDER BY id', officeId),
     goals: all(`SELECT g.*, (SELECT text FROM messages m WHERE m.goal_id=g.id AND m.role='employee' ORDER BY m.id DESC LIMIT 1) AS last_reply FROM goals g WHERE office_id=? ORDER BY id DESC LIMIT 40`, officeId)
-      .map(g => ({ ...g, doc: undefined,
+      .map(g => ({ ...g, doc: undefined, memory: undefined,
         spend: get(`SELECT COALESCE(SUM(cost_usd),0) c, COUNT(*) n, GROUP_CONCAT(DISTINCT model) models FROM usage WHERE goal_id=? OR task_id IN (SELECT id FROM tasks WHERE goal_id=?)`, g.id, g.id),
         files: [...new Set([...parseJSON(g.files, []), ...all('SELECT outputs FROM tasks WHERE goal_id=?', g.id).flatMap(t => parseJSON(t.outputs, []))])].filter(f => fs.existsSync(f)) })),
     tasks: all(`SELECT * FROM tasks WHERE office_id=? AND (status NOT IN ('done','failed','cancelled') OR id IN (SELECT id FROM tasks WHERE office_id=? ORDER BY id DESC LIMIT 80)) ORDER BY id DESC`, officeId, officeId)
@@ -267,7 +267,9 @@ try { const saved = getSetting(0, 'claude_limits'); if (saved) Object.assign(eng
     if (!emp) return send(res, 404, { error: 'Empleado no encontrado' });
     if (!seg[2] && m === 'GET') {
       return send(res, 200, { ...emp, tools: parseJSON(emp.tools, []), approval_tools: parseJSON(emp.approval_tools, []),
-        messages: all('SELECT * FROM messages WHERE employee_id=? AND goal_id IS NULL ORDER BY id DESC LIMIT 60', id).reverse().map(m => ({ ...m, files: parseJSON(m.files, []).filter(f => fs.existsSync(f)) })),
+        messages: (() => { const pj = Number(url.searchParams.get('project') || 0);
+          return all(`SELECT * FROM messages WHERE employee_id=? AND goal_id IS NULL AND ${pj ? 'project_id=?' : 'project_id IS NULL'} ORDER BY id DESC LIMIT 60`, ...[id, ...(pj ? [pj] : [])]).reverse().map(m => ({ ...m, files: parseJSON(m.files, []).filter(f => fs.existsSync(f)) })); })(),
+        chatProjects: all(`SELECT DISTINCT m.project_id AS id, p.name FROM messages m LEFT JOIN projects p ON p.id=m.project_id WHERE m.employee_id=? AND m.goal_id IS NULL`, id),
         tasks: all('SELECT id, title, status, engine, model, cost_usd, created_at, finished_at, error, review, goal_id FROM tasks WHERE employee_id=? ORDER BY id DESC LIMIT 50', id),
         knowledge: all('SELECT * FROM knowledge WHERE employee_id=? ORDER BY id DESC', id),
         changes: all("SELECT * FROM changes WHERE entity='employee' AND entity_id=? ORDER BY id DESC LIMIT 50", id),
@@ -302,7 +304,12 @@ try { const saved = getSetting(0, 'claude_limits'); if (saved) Object.assign(eng
       work.chat(officeId, id, b.text, b.project_id || null).catch(e => log(officeId, { employee_id: id, kind: 'error', text: e.message }));
       return send(res, 200, { ok: true });
     }
-    if (seg[2] === 'reset-chat' && m === 'POST') { update('employees', id, { session_id: null }); run('DELETE FROM messages WHERE employee_id=? AND goal_id IS NULL', id); changed(); return send(res, 200, { ok: true }); }
+    if (seg[2] === 'reset-chat' && m === 'POST') {
+      const b = await body(req), pj = Number(b.project_id || 0);
+      run('DELETE FROM chat_sessions WHERE employee_id=? AND project_key=?', id, pj);
+      run(`DELETE FROM messages WHERE employee_id=? AND goal_id IS NULL AND ${pj ? 'project_id=?' : 'project_id IS NULL'}`, ...[id, ...(pj ? [pj] : [])]);
+      changed(); return send(res, 200, { ok: true });
+    }
     if (seg[2] === 'pause' && m === 'POST') { const b = await body(req); work.setPaused(officeId, id, !!b.paused); return send(res, 200, { ok: true }); }
     if (seg[2] === 'stop' && m === 'POST') { work.stopEmployee(officeId, id); return send(res, 200, { ok: true }); }
     if (seg[2] === 'knowledge' && m === 'POST') {
@@ -318,7 +325,8 @@ try { const saved = getSetting(0, 'claude_limits'); if (saved) Object.assign(eng
     if (!seg[1] && m === 'POST') {
       const b = await body(req);
       if (!b.text?.trim()) return send(res, 400, { error: 'Escribe el encargo' });
-      return send(res, 200, { id: await work.createGoal(officeId, { text: b.text.trim(), project_id: b.project_id || null, importance: b.importance || 'normal' }) });
+      const gid = await work.createGoal(officeId, { text: b.text.trim(), project_id: b.project_id || null, importance: b.importance || 'normal', thread_id: b.thread_id || null });
+      return send(res, 200, { id: gid, thread_id: get('SELECT thread_id FROM goals WHERE id=?', gid).thread_id });
     }
     const g = own('goals', id);
     if (!g) return send(res, 404, { error: 'Encargo no encontrado' });
@@ -328,6 +336,53 @@ try { const saved = getSetting(0, 'claude_limits'); if (saved) Object.assign(eng
       messages: all('SELECT * FROM messages WHERE goal_id=? ORDER BY id', id) });
     if (seg[2] === 'answer' && m === 'POST') { const b = await body(req); work.answerGoal(officeId, id, b.text); return send(res, 200, { ok: true }); }
     if (seg[2] === 'cancel' && m === 'POST') { work.cancelGoal(officeId, id); return send(res, 200, { ok: true }); }
+  }
+
+  // conversaciones
+  if (seg[0] === 'threads') {
+    if (!seg[1] && m === 'GET') {
+      const list = all(`SELECT t.*, p.name AS project,
+          (SELECT COUNT(*) FROM goals g WHERE g.thread_id=t.id) AS n,
+          (SELECT COUNT(*) FROM goals g WHERE g.thread_id=t.id AND g.status IN ('planning','running','reporting','needs_info')) AS active,
+          (SELECT m.text FROM messages m JOIN goals g ON g.id=m.goal_id WHERE g.thread_id=t.id ORDER BY m.id DESC LIMIT 1) AS last
+        FROM threads t LEFT JOIN projects p ON p.id=t.project_id WHERE t.office_id=? ORDER BY t.pinned DESC, t.updated_at DESC`, officeId);
+      return send(res, 200, list.map(t => ({ ...t, last: (t.last || '').slice(0, 140) })));
+    }
+    if (!seg[1] && m === 'POST') {
+      const b = await body(req);
+      return send(res, 200, { id: work.newThread(officeId, { project_id: b.project_id || null, title: b.title || null }) });
+    }
+    const th = own('threads', id);
+    if (!th) return send(res, 404, { error: 'Conversación no encontrada' });
+    if (!seg[2] && m === 'GET') {
+      const goals = all('SELECT * FROM goals WHERE thread_id=? ORDER BY id', id).map(g => {
+        const tasks = all('SELECT id, title, status, parent_id, employee_id, outputs FROM tasks WHERE goal_id=?', g.id);
+        const top = tasks.filter(t => !t.parent_id);
+        return { id: g.id, text: g.text, status: g.status, importance: g.importance, created_at: g.created_at, finished_at: g.finished_at, needs_report: g.needs_report, pdf: g.pdf, source: g.source,
+          messages: all('SELECT id, role, text, created_at FROM messages WHERE goal_id=? ORDER BY id', g.id),
+          tasks: { total: top.length, done: top.filter(t => ['done', 'failed', 'cancelled'].includes(t.status)).length, running: tasks.filter(t => t.status === 'running').map(t => ({ title: t.title, who: get('SELECT name FROM employees WHERE id=?', t.employee_id)?.name })) },
+          files: [...new Set([...parseJSON(g.files, []), ...tasks.flatMap(t => parseJSON(t.outputs, []))])].filter(f => fs.existsSync(f)),
+          spend: get(`SELECT COALESCE(SUM(cost_usd),0) c, COUNT(*) n, GROUP_CONCAT(DISTINCT model) models FROM usage WHERE goal_id=? OR task_id IN (SELECT id FROM tasks WHERE goal_id=?)`, g.id, g.id) };
+      });
+      return send(res, 200, { ...th, project: th.project_id ? get('SELECT name, folder FROM projects WHERE id=?', th.project_id) : null, goals });
+    }
+    if (!seg[2] && m === 'PATCH') { const b = pick(await body(req), ['title', 'archived', 'pinned', 'project_id', 'memory']); update('threads', id, b); changed(); return send(res, 200, { ok: true }); }
+    if (!seg[2] && m === 'DELETE') { update('threads', id, { archived: 1 }); changed(); return send(res, 200, { ok: true }); }
+  }
+
+  // adjuntar archivos a una conversación (se guardan en la carpeta del proyecto)
+  if (p === '/api/upload' && m === 'POST') {
+    const th = get('SELECT * FROM threads WHERE id=? AND office_id=?', Number(url.searchParams.get('thread') || 0), officeId);
+    const proj = th?.project_id ? get('SELECT * FROM projects WHERE id=?', th.project_id) : null;
+    const dir = path.join(work.workspaceFor(officeId, proj), 'adjuntos');
+    fs.mkdirSync(dir, { recursive: true });
+    const name = path.basename(decodeURIComponent(req.headers['x-filename'] || 'archivo')).replace(/[\\/:*?"<>|]/g, '_') || 'archivo';
+    let target = path.join(dir, name), i = 1;
+    while (fs.existsSync(target)) target = path.join(dir, name.replace(/(\.[^.]*)?$/, `-${i++}$1`));
+    const chunks = []; let size = 0;
+    for await (const c of req) { size += c.length; if (size > 50e6) return send(res, 400, { error: 'El archivo es demasiado grande (máx. 50 MB)' }); chunks.push(c); }
+    fs.writeFileSync(target, Buffer.concat(chunks));
+    return send(res, 200, { path: target, name: path.basename(target) });
   }
 
   // tareas directas

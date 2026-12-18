@@ -53,7 +53,15 @@ El botón **2D** cambia a la vista pixel-art. El selector de arriba a la izquier
 Se abre el navegador en `http://localhost:4700`. Para **cerrar ELIOT**, cierra la ventana negra (la terminal).
 La primera vez, un asistente te pide el nombre de tu oficina, detecta tus IA y te deja añadir proyectos.
 
-## 3. Uso diario
+## 3. Conversaciones
+
+- Cada **conversación** pertenece a un proyecto y tiene **su propia memoria**: si dices "cámbialo a azul", ELIOT sabe a qué te refieres porque ve lo que se hizo antes en esa conversación (y no lo de otras).
+- Además, cada proyecto tiene una **memoria de proyecto** (marca, colores, público, tono…) que conocen todas sus conversaciones y todos los empleados. ELIOT la va completando y puedes editarla en Proyectos → Editar.
+- Arriba del chat: pulsa el título para ver todas las conversaciones agrupadas por proyecto (buscar, renombrar, fijar, archivar), **＋** para empezar otra y **⇤** para ampliar el chat.
+- **Enter** envía y **Mayús+Enter** hace salto de línea. Puedes **arrastrar archivos** al chat o usar el 📎: se guardan en la carpeta `adjuntos` del proyecto y ELIOT los ve.
+- El chat directo con cada empleado también va **separado por proyecto**.
+
+## 4. Uso diario
 
 | Quiero… | Dónde |
 |---|---|
@@ -74,7 +82,7 @@ La primera vez, un asistente te pide el nombre de tu oficina, detecta tus IA y t
 
 **Estados en la oficina:** 🟢 trabajando · 🔵 pensando · 🟣 colaborando (línea entre dos mesas) · 🟡 revisando · 🔴 te necesita · 🟠 error · gris = en pausa o disponible.
 
-## 4. Qué funciona de verdad y qué no
+## 5. Qué funciona de verdad y qué no
 
 **Funciona (probado en Mac con Claude Code):**
 - Director que planifica, reparte, revisa, pide correcciones y redacta el informe final.
@@ -102,7 +110,7 @@ La primera vez, un asistente te pide el nombre de tu oficina, detecta tus IA y t
 - Los modelos locales (Ollama) solo redactan texto: no navegan ni tocan archivos. ELIOT solo les da tareas sencillas de texto.
 - Varios empleados a la vez gastan el límite de tu plan más deprisa. Por defecto trabajan 2 a la vez (configurable).
 
-## 5. Costes
+## 6. Costes
 
 | Concepto | Coste |
 |---|---|
@@ -114,7 +122,7 @@ La primera vez, un asistente te pide el nombre de tu oficina, detecta tus IA y t
 
 En 💶 Gastos, las cifras son el **coste equivalente** que informa cada IA. Con suscripción no se cobra aparte: sirve para ver qué empleado, tarea o proyecto consume más de tu plan.
 
-## 6. Consumo y límites
+## 7. Consumo y límites
 
 En **Más → Consumo** (o pulsando el indicador de estado de arriba) ves:
 - **Cuánto te queda de tu plan de Claude**: el límite de 5 horas y el semanal, y cuándo se renueva cada uno.
@@ -126,7 +134,7 @@ En **Más → Consumo** (o pulsando el indicador de estado de arriba) ves:
   - **Ahorro:** organizar, revisar y redactar pasan al modelo barato.
   - **Ahorro máximo:** todo lo que no sea "Importante" va con el modelo barato.
 
-## 7. Dónde están mis datos
+## 8. Dónde están mis datos
 
 - Base de datos y copias de este ordenador: carpeta `.eliot` dentro de tu usuario (`~/.eliot` en Mac, `C:\Users\<tú>\.eliot` en Windows).
 - Proyectos sin carpeta propia: `~/ELIOT-proyectos/`.
@@ -134,7 +142,7 @@ En **Más → Consumo** (o pulsando el indicador de estado de arriba) ves:
 - ELIOT hace copias de seguridad al arrancar, cada día y antes de cambios grandes. Si algo se pierde: **Ajustes → Seguridad y datos → Recuperar una copia** (o, si al abrir ELIOT sale el asistente de bienvenida, el botón **Recuperar mi oficina**).
 - Cada ordenador tiene sus propios datos: si abres ELIOT en otro PC, empieza vacío. Para pasar tu oficina a otro ordenador, copia la carpeta `.eliot`. Las cuentas de IA se inician en el otro ordenador.
 
-## 8. Para más adelante: Elliot Manager
+## 9. Para más adelante: Elliot Manager
 
 La base ya está preparada para crear oficinas para otras empresas:
 - Varias oficinas separadas, cada una con sus empleados, proyectos, permisos, gastos e historial.

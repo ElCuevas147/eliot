@@ -143,7 +143,23 @@ addColumn('goals', 'pdf', 'TEXT');
 addColumn('goals', 'doc', 'TEXT');
 addColumn('usage', 'purpose', 'TEXT');
 addColumn('goals', 'needs_report', 'INTEGER DEFAULT 0');
-addColumn('usage', 'goal_id', 'INTEGER');   // el jefe decide si hace falta informe/PDF
+addColumn('usage', 'goal_id', 'INTEGER');
+// Conversaciones: cada una con su proyecto y su propia memoria (no se mezclan entre sí)
+db.exec(`CREATE TABLE IF NOT EXISTS threads (
+  id INTEGER PRIMARY KEY, office_id INTEGER NOT NULL, project_id INTEGER, title TEXT,
+  archived INTEGER DEFAULT 0, pinned INTEGER DEFAULT 0, memory TEXT,
+  created_at TEXT DEFAULT (datetime('now')), updated_at TEXT DEFAULT (datetime('now'))
+)`);
+addColumn('goals', 'thread_id', 'INTEGER');
+addColumn('messages', 'project_id', 'INTEGER');        // chats directos con empleados: separados por proyecto
+db.exec(`CREATE TABLE IF NOT EXISTS chat_sessions (employee_id INTEGER, project_key INTEGER, session_id TEXT, PRIMARY KEY (employee_id, project_key))`);
+// Migración: los encargos antiguos se agrupan en una conversación por proyecto
+for (const g of db.prepare('SELECT DISTINCT office_id, project_id FROM goals WHERE thread_id IS NULL').all()) {
+  const pname = g.project_id ? db.prepare('SELECT name FROM projects WHERE id=?').get(g.project_id)?.name : null;
+  const r = db.prepare('INSERT INTO threads (office_id, project_id, title) VALUES (?,?,?)').run(g.office_id, g.project_id, pname ? `${pname} (anteriores)` : 'Conversaciones anteriores');
+  db.prepare(`UPDATE goals SET thread_id=? WHERE office_id=? AND thread_id IS NULL AND ${g.project_id ? 'project_id=?' : 'project_id IS NULL'}`).run(...[r.lastInsertRowid, g.office_id, ...(g.project_id ? [g.project_id] : [])]);
+  db.prepare("UPDATE threads SET updated_at=(SELECT MAX(created_at) FROM goals WHERE thread_id=?) WHERE id=?").run(r.lastInsertRowid, r.lastInsertRowid);
+}   // el jefe decide si hace falta informe/PDF
 addColumn('tasks', 'outputs', "TEXT DEFAULT '[]'");   // archivos creados o modificados por el empleado
 addColumn('goals', 'files', "TEXT DEFAULT '[]'");    // archivos creados por ELIOT al responder
 addColumn('messages', 'files', "TEXT DEFAULT '[]'"); // archivos creados en un chat directo   // para qué se usó: plan, reparto, trabajo, revision, informe, documento, chat   // documento para humanos (JSON) que va en el PDF                  // subtarea de un jefe de departamento
